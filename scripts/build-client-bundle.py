@@ -312,6 +312,13 @@ def is_link_or_junction(path: Path) -> bool:
 
 
 def remove_link_or_junction(path: Path) -> None:
+    if os.name == "nt":
+        try:
+            if is_link_or_junction(path) and path.is_dir():
+                os.rmdir(path)
+                return
+        except OSError:
+            pass
     try:
         path.unlink()
     except IsADirectoryError:
@@ -323,9 +330,22 @@ def remove_link_or_junction(path: Path) -> None:
             raise
 
 
-def materialize_all_symlinks(root: Path) -> None:
+def resolve_bundled_link_target(link: Path, bundle_root: Path, source_omp: Path | None = None) -> Path:
+    """Resolve a bundle link target, remapping Windows absolute intra-PLUGIN workspace links onto bundle_root/omp."""
+    target = link.resolve(strict=True)
+    if target.is_relative_to(bundle_root):
+        return target
+    if source_omp is not None and target.is_relative_to(source_omp):
+        mapped = (bundle_root / "omp" / target.relative_to(source_omp)).resolve(strict=True)
+        if mapped.is_relative_to(bundle_root):
+            return mapped
+    raise RuntimeError(f"A bundle symlink points outside the bundle root: {link} -> {target}")
+
+
+def materialize_all_symlinks(root: Path, source_omp: Path | None = None) -> None:
     """Replace internal symlinks with real files/directories so Windows .zip archives carry zero symlinks."""
     root = root.resolve(strict=True)
+    resolved_source_omp = source_omp.resolve(strict=True) if source_omp is not None else None
     # Remove unused CLI .bin symlink folders and workspace .node symlinks before expanding package links,
     # keeping exactly one copy of the platform .node addon inside node_modules/@oh-my-pi/pi-natives-<tag>/.
     for bin_links in (
@@ -360,14 +380,27 @@ def materialize_all_symlinks(root: Path) -> None:
         for link in symlinks:
             if not is_link_or_junction(link):
                 continue
-            target = link.resolve(strict=True)
-            if not target.is_relative_to(root):
-                raise RuntimeError(f"A bundle symlink points outside the bundle root: {link} -> {target}")
+            target = resolve_bundled_link_target(link, root, resolved_source_omp)
             remove_link_or_junction(link)
             if target.is_dir():
                 shutil.copytree(target, link, symlinks=False)
             else:
                 shutil.copy2(target, link)
+
+
+def relativize_internal_symlinks(root: Path, source_omp: Path | None = None) -> None:
+    """Rewrite any absolute intra-PLUGIN symlinks inside a POSIX bundle into portable relative symlinks."""
+    root = root.resolve(strict=True)
+    resolved_source_omp = source_omp.resolve(strict=True) if source_omp is not None else None
+    for directory, names, files in os.walk(root, followlinks=False):
+        for name in names + files:
+            link = Path(directory) / name
+            if is_link_or_junction(link):
+                target = resolve_bundled_link_target(link, root, resolved_source_omp)
+                if link.is_symlink() and Path(os.readlink(link)).is_absolute():
+                    rel = os.path.relpath(target, link.parent)
+                    remove_link_or_junction(link)
+                    link.symlink_to(rel)
 
 
 def check_links(root: Path) -> None:
@@ -432,9 +465,10 @@ def copy_client_omp(destination: Path, target_name: str, materialize_links: bool
     copy_file(bun_source, destination / "bin" / bun_exe, executable=True)
 
     if materialize_links:
-        materialize_all_symlinks(destination.parent)
+        materialize_all_symlinks(destination.parent, source_omp=PLUGIN)
         addons = sorted((destination / "node_modules" / native_pkg).glob("*.node"))
     else:
+        relativize_internal_symlinks(destination.parent, source_omp=PLUGIN)
         native_dir = destination / "vendor/omp/packages/natives/native"
         if native_dir.is_dir():
             for existing in list(native_dir.glob("*.node")):

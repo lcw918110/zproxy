@@ -186,6 +186,7 @@ def build_hermetic_environment(working: Path) -> dict[str, str]:
             str(Path(sys_root) / "System32" / "Wbem"),
         ]
         env["PATH"] = os.pathsep.join(win_dirs)
+        env.setdefault("PATHEXT", ".COM;.EXE;.BAT;.CMD")
     else:
         (commands / "python3").symlink_to(Path(sys.executable).resolve())
         (commands / "python").symlink_to(Path(sys.executable).resolve())

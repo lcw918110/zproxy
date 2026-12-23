@@ -182,7 +182,7 @@ module OmpWorker =
                 let allowedKeys =
                     [ "PATH"; "LD_LIBRARY_PATH"; "DYLD_LIBRARY_PATH"; "DYLD_FALLBACK_LIBRARY_PATH"
                       "TMPDIR"; "TEMP"; "TMP"; "LANG"; "LC_ALL"; "TZ"
-                      "SystemRoot"; "WINDIR"; "COMSPEC"; "PATHEXT"; "PROCESSOR_ARCHITECTURE"; "NUMBER_OF_PROCESSORS"
+                      "SystemRoot"; "SYSTEMDRIVE"; "WINDIR"; "COMSPEC"; "PATHEXT"; "PROCESSOR_ARCHITECTURE"; "NUMBER_OF_PROCESSORS"
                       "ZPROXY_OMP_TRACE"; "ZPROXY_OMP_TRACE_DIR"; "ZPROXY_PYTHON" ]
                 let environment =
                     allowedKeys
