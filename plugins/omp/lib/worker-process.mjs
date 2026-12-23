@@ -1,16 +1,74 @@
-// Shared lifecycle host for private 0700/0600 Unix-socket worker subprocesses
-// and backpressure-aware streaming HTTP/1.1 calls over Unix domain sockets.
+// Shared lifecycle host for private 0700/0600 Unix-socket or capability-gated
+// loopback-TCP worker subprocesses and backpressure-aware streaming HTTP/1.1 calls.
 
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { request as httpRequest } from "node:http";
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { chmod, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { SAFE_RESPONSE_HEADERS } from "./headers.mjs";
+import { join, resolve as resolvePath } from "node:path";
+import { PRIVATE_HEADERS, SAFE_RESPONSE_HEADERS } from "./headers.mjs";
 import { readBoundedBytes } from "./streams.mjs";
 
 const MAX_HANDSHAKE_BYTES = 1024;
 const DEFAULT_MAX_WORKER_JSON = 16 * 1024 * 1024;
+const WINDOWS_SYSTEM_ENV_KEYS = Object.freeze([
+  "SystemRoot",
+  "WINDIR",
+  "COMSPEC",
+  "PATHEXT",
+  "PROCESSOR_ARCHITECTURE",
+  "NUMBER_OF_PROCESSORS",
+]);
+
+export const IPC_TOKEN_ENV = "ZPROXY_IPC_TOKEN";
+export const IPC_TOKEN_HEADER = PRIVATE_HEADERS.IPC_TOKEN;
+
+/** Keep POSIX Unix socket paths well below macOS's 104-byte sun_path limit. */
+export function shortTempRoot() {
+  const base = tmpdir();
+  if (process.platform !== "win32" && base.length > 48 && existsSync("/tmp")) {
+    return "/tmp";
+  }
+  return base;
+}
+
+/** Parse either a filesystem Unix socket path or `tcp://127.0.0.1:<port>`. */
+export function parseIpcEndpoint(spec, { allowZeroPort = false } = {}) {
+  if (typeof spec !== "string" || spec.trim() === "") {
+    throw new Error("Invalid IPC endpoint.");
+  }
+  if (spec.startsWith("tcp://")) {
+    const match = /^tcp:\/\/127\.0\.0\.1:(\d{1,5})$/u.exec(spec.trim());
+    if (!match) throw new Error("Loopback TCP IPC endpoints must use tcp://127.0.0.1:<port>.");
+    const port = Number(match[1]);
+    const minPort = allowZeroPort ? 0 : 1;
+    if (!Number.isInteger(port) || port < minPort || port > 65535) {
+      throw new Error("Invalid loopback TCP IPC port.");
+    }
+    return { kind: "tcp", host: "127.0.0.1", port };
+  }
+  return { kind: "unix", path: resolvePath(spec) };
+}
+
+/** Constant-time verification for 256-bit+ IPC capability tokens. */
+export function verifyIpcToken(expected, actual) {
+  if (typeof expected !== "string" || expected.length < 32 || typeof actual !== "string") {
+    return false;
+  }
+  const expectedBuf = Buffer.from(expected, "utf8");
+  const actualBuf = Buffer.from(actual, "utf8");
+  if (expectedBuf.length !== actualBuf.length) return false;
+  return timingSafeEqual(expectedBuf, actualBuf);
+}
+
+function forceKillChild(child) {
+  if (!child) return;
+  try {
+    if (process.platform === "win32") child.kill();
+    else child.kill("SIGKILL");
+  } catch {}
+}
 
 /** Read a bounded JSON response from a private worker socket and map non-2xx errors. */
 export async function readWorkerJson(response, { label = "worker", limit = DEFAULT_MAX_WORKER_JSON } = {}) {
@@ -41,9 +99,16 @@ export async function readWorkerJson(response, { label = "worker", limit = DEFAU
   return parsed;
 }
 
-/** Stream one HTTP/1.1 request/response over a private Unix socket with backpressure. */
-export function unixHttpRequest(socketPath, path, { method = "POST", body, headers = {}, signal } = {}) {
+/** Stream one HTTP/1.1 request/response over a private Unix socket or loopback TCP endpoint with backpressure. */
+export function unixHttpRequest(socketPath, path, { method = "POST", body, headers = {}, ipcToken, signal } = {}) {
   return new Promise((resolve, reject) => {
+    let endpoint;
+    try {
+      endpoint = parseIpcEndpoint(socketPath);
+    } catch (error) {
+      reject(error);
+      return;
+    }
     const source = body?.getReader ? body.getReader() : undefined;
     const rawBody = source ? undefined : body;
     let incoming;
@@ -61,11 +126,17 @@ export function unixHttpRequest(socketPath, path, { method = "POST", body, heade
     };
 
     const reqHeaders = { connection: "close", ...headers };
+    if (ipcToken) {
+      reqHeaders[IPC_TOKEN_HEADER] = ipcToken;
+    }
     if (rawBody !== undefined && reqHeaders["content-length"] === undefined) {
       reqHeaders["content-length"] = String(Buffer.byteLength(rawBody));
     }
 
-    const request = httpRequest({ socketPath, path, method, agent: false, headers: reqHeaders });
+    const transportTarget = endpoint.kind === "tcp"
+      ? { host: endpoint.host, port: endpoint.port }
+      : { socketPath: endpoint.path };
+    const request = httpRequest({ ...transportTarget, path, method, agent: false, headers: reqHeaders });
 
     const cleanup = () => {
       if (closed) return;
@@ -174,7 +245,8 @@ export function unixHttpRequest(socketPath, path, { method = "POST", body, heade
 }
 
 /**
- * Own one lazily started subprocess communicating over a private 0700/0600 Unix socket.
+ * Own one lazily started subprocess communicating over a private 0700/0600 Unix socket
+ * (POSIX) or capability-authenticated ephemeral loopback TCP port (Windows).
  * Registers no global exit handler until `start()` is invoked.
  */
 export function createPrivateSocketProcess({
@@ -184,22 +256,27 @@ export function createPrivateSocketProcess({
   envAllowlist = [],
   startupTimeoutMs = 30000,
   shutdownTimeoutMs = 3000,
+  transport = process.platform === "win32" ? "tcp" : "unix",
   onStderr,
   onExit,
   name = "worker",
 } = {}) {
+  if (transport !== "unix" && transport !== "tcp") {
+    throw new Error(`Unsupported worker transport: ${transport}`);
+  }
   let starting;
   let closing;
   let child;
   let folder;
   let socket;
+  let ipcToken;
   let stopping = false;
   let stoppedChild;
   let exitHookRegistered = false;
   const drains = [];
 
   const onProcessExit = () => {
-    try { child?.kill("SIGKILL"); } catch {}
+    forceKillChild(child);
     if (folder) {
       try { rmSync(folder, { recursive: true, force: true }); } catch {}
     }
@@ -240,9 +317,15 @@ export function createPrivateSocketProcess({
   const stopChild = () => {
     if (!child) return Promise.resolve();
     return stoppedChild ??= (async () => {
+      try { child.stdin?.end?.(); } catch {}
       if (child.exitCode !== null) return;
+      if (process.platform === "win32") {
+        forceKillChild(child);
+        await child.exited;
+        return;
+      }
       const timer = setTimeout(() => {
-        try { child.kill("SIGKILL"); } catch {}
+        forceKillChild(child);
       }, shutdownTimeoutMs);
       try {
         try { child.kill("SIGTERM"); } catch {}
@@ -253,22 +336,43 @@ export function createPrivateSocketProcess({
     })();
   };
 
+  const removeFolder = async () => {
+    if (!folder) return;
+    await rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 }).catch(() => {});
+  };
+
   const start = () => starting ??= (async () => {
     try {
       if (stopping) throw new Error(`The ${name} process is closed.`);
-      folder = await mkdtemp(join(tmpdir(), prefix));
-      await chmod(folder, 0o700);
+      folder = await mkdtemp(join(shortTempRoot(), prefix));
+      if (process.platform !== "win32") {
+        await chmod(folder, 0o700);
+      }
       if (stopping) throw new Error(`The ${name} process is closed.`);
-      socket = join(folder, socketName);
+      const keys = process.platform === "win32"
+        ? [...new Set([...envAllowlist, ...WINDOWS_SYSTEM_ENV_KEYS])]
+        : envAllowlist;
       const env = Object.fromEntries(
-        envAllowlist
+        keys
           .filter((key) => process.env[key] !== undefined)
           .map((key) => [key, process.env[key]]),
       );
       env.TMPDIR = folder;
-      const command = buildCommand({ socketPath: socket, folder, env });
+      if (process.platform === "win32") {
+        env.TEMP = folder;
+        env.TMP = folder;
+      }
+      const requestedEndpoint = transport === "tcp" ? "tcp://127.0.0.1:0" : join(folder, socketName);
+      if (transport === "tcp") {
+        ipcToken = randomBytes(32).toString("hex");
+        env[IPC_TOKEN_ENV] = ipcToken;
+      } else {
+        socket = requestedEndpoint;
+      }
+      env.ZPROXY_PARENT_STDIN = "1";
+      const command = buildCommand({ socketPath: requestedEndpoint, folder, env, transport });
       attachExitHook();
-      child = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env });
+      child = Bun.spawn(command, { stdin: "pipe", stdout: "pipe", stderr: "pipe", env });
       drains.push(relayStderr(child.stderr));
       void child.exited.then(() => {
         if (!stopping) onExit?.();
@@ -276,7 +380,7 @@ export function createPrivateSocketProcess({
 
       const reader = child.stdout.getReader();
       const deadline = setTimeout(() => {
-        try { child.kill("SIGKILL"); } catch {}
+        forceKillChild(child);
       }, startupTimeoutMs);
       const decoder = new TextDecoder();
       let line = "";
@@ -290,7 +394,16 @@ export function createPrivateSocketProcess({
           }
         }
         const firstLine = line.slice(0, line.indexOf("\n")).trim();
-        if (firstLine !== "READY") {
+        if (transport === "tcp") {
+          if (!firstLine.startsWith("READY ")) {
+            throw new Error(`The ${name} process did not become ready.`);
+          }
+          const parsed = parseIpcEndpoint(firstLine.slice("READY ".length).trim());
+          if (parsed.kind !== "tcp") {
+            throw new Error(`The ${name} process reported an invalid TCP endpoint.`);
+          }
+          socket = `tcp://${parsed.host}:${parsed.port}`;
+        } else if (firstLine !== "READY") {
           throw new Error(`The ${name} process did not become ready.`);
         }
       } finally {
@@ -305,7 +418,7 @@ export function createPrivateSocketProcess({
       detachExitHook();
       await stopChild();
       await Promise.allSettled(drains);
-      if (folder) await rm(folder, { recursive: true, force: true });
+      await removeFolder();
       throw error;
     }
   })();
@@ -314,6 +427,7 @@ export function createPrivateSocketProcess({
     get started() { return starting !== undefined; },
     get running() { return !stopping && Boolean(child) && child.exitCode === null; },
     get socketPath() { return socket; },
+    get ipcToken() { return ipcToken; },
     start,
     close() {
       if (closing) return closing;
@@ -325,7 +439,8 @@ export function createPrivateSocketProcess({
           if (starting) await starting.catch(() => {});
           await Promise.allSettled(drains);
         } finally {
-          if (folder) await rm(folder, { recursive: true, force: true });
+          ipcToken = undefined;
+          await removeFolder();
         }
       })();
     },

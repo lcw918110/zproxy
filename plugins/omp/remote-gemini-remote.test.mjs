@@ -1248,7 +1248,7 @@ describe("8. gemini-remote-login.mjs CLI parsing, --import-local, --import-token
         ["--auth-db", dbPath, "--import-local", localCfgDir, "--accept-tos"],
         { worker: fakeWorker },
       );
-      expect((await stat(dbPath)).mode & 0o777).toBe(0o600);
+      if (process.platform !== "win32") expect((await stat(dbPath)).mode & 0o777).toBe(0o600);
       expect(importedPayloads.at(-1)).toMatchObject({
         refreshToken: REFRESH_A,
         clientId: CLIENT_ID_SAMPLE,
@@ -1343,8 +1343,8 @@ describe("8. gemini-remote-login.mjs CLI parsing, --import-local, --import-token
 // ============================================================================
 describe("9. Real static Go zproxy-gemini-remote binary contract", () => {
   test("starts over private 0600 unix socket, serves /health, rejects native tools & unknown JSON fields, and shuts down cleanly", async () => {
-    if (!hasGeminiRemoteBinary()) {
-      // Integration wave builds bin/zproxy-gemini-remote; skip gracefully when absent.
+    if (process.platform !== "linux" || !hasGeminiRemoteBinary()) {
+      // zproxy-gemini-remote is a remote-server-only static Linux ELF worker; skip on non-Linux hosts or when absent.
       return;
     }
 

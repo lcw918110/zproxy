@@ -53,8 +53,8 @@ module OmpEgressTests =
         new HttpClient(handler, disposeHandler = true)
 
     let private tempFolder () =
-        let path = Path.Combine(Path.GetTempPath(), "zpx-egress-test-" + Guid.NewGuid().ToString("N").Substring(0, 10))
-        Directory.CreateDirectory(path) |> ignore
+        let path = Path.Combine(OmpWorker.shortTempRoot (), "zpx-eg-t-" + Guid.NewGuid().ToString("N").Substring(0, 10))
+        OmpWorker.createPrivateDirectory path
         path
 
     [<Fact>]
@@ -76,145 +76,148 @@ module OmpEgressTests =
 
     [<Fact>]
     let ``Relay forwards H3 request, strips hop-by-hop headers, and records stats`` () = task {
-        let folder = tempFolder ()
-        try
-            use recorder =
-                new RecordingHandler(fun _ _ -> task {
-                    let reply = new HttpResponseMessage(HttpStatusCode.OK)
-                    reply.Version <- HttpVersion.Version30
-                    reply.Headers.TryAddWithoutValidation("X-Upstream-Trace", "ok-h3") |> ignore
-                    reply.Content <- new StringContent("{\"ok\":true}", Encoding.UTF8, "application/json")
-                    return reply
-                })
-            let relay = new OmpEgress.RelayHost(folder, recorder)
+        if not (OperatingSystem.IsWindows()) then
+            let folder = tempFolder ()
             try
-                do! relay.StartAsync(CancellationToken.None)
-                if OperatingSystem.IsLinux() then
-                    let mode = File.GetUnixFileMode(relay.SocketPath)
-                    Assert.Equal(UnixFileMode.UserRead ||| UnixFileMode.UserWrite, mode)
+                use recorder =
+                    new RecordingHandler(fun _ _ -> task {
+                        let reply = new HttpResponseMessage(HttpStatusCode.OK)
+                        reply.Version <- HttpVersion.Version30
+                        reply.Headers.TryAddWithoutValidation("X-Upstream-Trace", "ok-h3") |> ignore
+                        reply.Content <- new StringContent("{\"ok\":true}", Encoding.UTF8, "application/json")
+                        return reply
+                    })
+                let relay = new OmpEgress.RelayHost(folder, recorder)
+                try
+                    do! relay.StartAsync(CancellationToken.None)
+                    if not (OperatingSystem.IsWindows()) then
+                        let mode = File.GetUnixFileMode(relay.SocketPath)
+                        Assert.Equal(UnixFileMode.UserRead ||| UnixFileMode.UserWrite, mode)
 
-                use client = unixClient relay.SocketPath
-                use req = new HttpRequestMessage(HttpMethod.Post, "http://egress.local/egress")
-                req.Headers.TryAddWithoutValidation(OmpEgress.TargetUrlHeader, "https://cloud.stencil.so/v1/chat/completions?stream=1") |> ignore
-                req.Headers.TryAddWithoutValidation("Authorization", "Bearer test-token") |> ignore
-                req.Headers.ConnectionClose <- true
-                req.Headers.TryAddWithoutValidation("Keep-Alive", "timeout=5") |> ignore
-                req.Headers.TryAddWithoutValidation("Proxy-Connection", "close") |> ignore
-                req.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, br") |> ignore
-                req.Content <- new StringContent("{\"model\":\"deepseek\"}", Encoding.UTF8, "application/json")
+                    use client = unixClient relay.SocketPath
+                    use req = new HttpRequestMessage(HttpMethod.Post, "http://egress.local/egress")
+                    req.Headers.TryAddWithoutValidation(OmpEgress.TargetUrlHeader, "https://cloud.stencil.so/v1/chat/completions?stream=1") |> ignore
+                    req.Headers.TryAddWithoutValidation("Authorization", "Bearer test-token") |> ignore
+                    req.Headers.ConnectionClose <- true
+                    req.Headers.TryAddWithoutValidation("Keep-Alive", "timeout=5") |> ignore
+                    req.Headers.TryAddWithoutValidation("Proxy-Connection", "close") |> ignore
+                    req.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, br") |> ignore
+                    req.Content <- new StringContent("{\"model\":\"deepseek\"}", Encoding.UTF8, "application/json")
 
-                use! res = client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead)
-                Assert.Equal(HttpStatusCode.OK, res.StatusCode)
-                Assert.Equal("ok-h3", res.Headers.GetValues("X-Upstream-Trace") |> Seq.head)
-                let! body = res.Content.ReadAsStringAsync()
-                Assert.Equal("{\"ok\":true}", body)
+                    use! res = client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead)
+                    Assert.Equal(HttpStatusCode.OK, res.StatusCode)
+                    Assert.Equal("ok-h3", res.Headers.GetValues("X-Upstream-Trace") |> Seq.head)
+                    let! body = res.Content.ReadAsStringAsync()
+                    Assert.Equal("{\"ok\":true}", body)
 
-                let captured = recorder.LastRequest.Value
-                Assert.Equal("https://cloud.stencil.so/v1/chat/completions?stream=1", captured.RequestUri.AbsoluteUri)
-                Assert.Equal(HttpVersion.Version30, captured.Version)
-                Assert.Equal(HttpVersionPolicy.RequestVersionOrLower, captured.VersionPolicy)
-                // Leave Host unset so SocketsHttpHandler derives it from the request URI.
-                Assert.Null(captured.Headers.Host)
-                Assert.Equal("cloud.stencil.so", captured.RequestUri.Authority)
-                Assert.Equal("{\"model\":\"deepseek\"}", recorder.LastBody)
-                Assert.Contains(recorder.LastHeaders, fun (k, v) -> k.Equals("Authorization", StringComparison.OrdinalIgnoreCase) && v = "Bearer test-token")
-                Assert.Contains(recorder.LastHeaders, fun (k, v) -> k.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase) && v.Contains("gzip"))
-                Assert.Contains(recorder.LastHeaders, fun (k, v) -> k.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase) && v.Contains("br"))
-                Assert.DoesNotContain(recorder.LastHeaders, fun (k, _) -> k.Equals("Connection", StringComparison.OrdinalIgnoreCase))
-                Assert.DoesNotContain(recorder.LastHeaders, fun (k, _) -> k.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase))
-                Assert.DoesNotContain(recorder.LastHeaders, fun (k, _) -> k.Equals("Keep-Alive", StringComparison.OrdinalIgnoreCase))
-                Assert.DoesNotContain(recorder.LastHeaders, fun (k, _) -> k.Equals(OmpEgress.TargetUrlHeader, StringComparison.OrdinalIgnoreCase))
+                    let captured = recorder.LastRequest.Value
+                    Assert.Equal("https://cloud.stencil.so/v1/chat/completions?stream=1", captured.RequestUri.AbsoluteUri)
+                    Assert.Equal(HttpVersion.Version30, captured.Version)
+                    Assert.Equal(HttpVersionPolicy.RequestVersionOrLower, captured.VersionPolicy)
+                    // Leave Host unset so SocketsHttpHandler derives it from the request URI.
+                    Assert.Null(captured.Headers.Host)
+                    Assert.Equal("cloud.stencil.so", captured.RequestUri.Authority)
+                    Assert.Equal("{\"model\":\"deepseek\"}", recorder.LastBody)
+                    Assert.Contains(recorder.LastHeaders, fun (k, v) -> k.Equals("Authorization", StringComparison.OrdinalIgnoreCase) && v = "Bearer test-token")
+                    Assert.Contains(recorder.LastHeaders, fun (k, v) -> k.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase) && v.Contains("gzip"))
+                    Assert.Contains(recorder.LastHeaders, fun (k, v) -> k.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase) && v.Contains("br"))
+                    Assert.DoesNotContain(recorder.LastHeaders, fun (k, _) -> k.Equals("Connection", StringComparison.OrdinalIgnoreCase))
+                    Assert.DoesNotContain(recorder.LastHeaders, fun (k, _) -> k.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase))
+                    Assert.DoesNotContain(recorder.LastHeaders, fun (k, _) -> k.Equals("Keep-Alive", StringComparison.OrdinalIgnoreCase))
+                    Assert.DoesNotContain(recorder.LastHeaders, fun (k, _) -> k.Equals(OmpEgress.TargetUrlHeader, StringComparison.OrdinalIgnoreCase))
 
-                use! statsRes = client.GetAsync("http://egress.local/stats")
-                Assert.Equal(HttpStatusCode.OK, statsRes.StatusCode)
-                let! statsJson = statsRes.Content.ReadAsStringAsync()
-                use doc = JsonDocument.Parse(statsJson)
-                Assert.True(doc.RootElement.GetProperty("ok").GetBoolean())
-                Assert.Equal(1L, doc.RootElement.GetProperty("h3").GetInt64())
-                Assert.Equal(0L, doc.RootElement.GetProperty("errors").GetInt64())
+                    use! statsRes = client.GetAsync("http://egress.local/stats")
+                    Assert.Equal(HttpStatusCode.OK, statsRes.StatusCode)
+                    let! statsJson = statsRes.Content.ReadAsStringAsync()
+                    use doc = JsonDocument.Parse(statsJson)
+                    Assert.True(doc.RootElement.GetProperty("ok").GetBoolean())
+                    Assert.Equal(1L, doc.RootElement.GetProperty("h3").GetInt64())
+                    Assert.Equal(0L, doc.RootElement.GetProperty("errors").GetInt64())
+                finally
+                    (relay :> IAsyncDisposable).DisposeAsync().AsTask().GetAwaiter().GetResult()
             finally
-                (relay :> IAsyncDisposable).DisposeAsync().AsTask().GetAwaiter().GetResult()
-        finally
-            if Directory.Exists(folder) then Directory.Delete(folder, true)
+                OmpWorker.deleteDirectoryBestEffort folder
     }
 
     [<Fact>]
     let ``Relay streams SSE chunks immediately without buffering`` () = task {
-        let folder = tempFolder ()
-        try
-            let releaseSecond = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-            use recorder =
-                new RecordingHandler(fun _ ct -> task {
-                    let pipe = new System.IO.Pipelines.Pipe()
-                    let _writer = task {
-                        try
-                            let chunk1 = Encoding.UTF8.GetBytes("data: first\n\n")
-                            let! _ = pipe.Writer.WriteAsync(chunk1, ct)
-                            let! _ = pipe.Writer.FlushAsync(ct)
-                            do! releaseSecond.Task.WaitAsync(ct)
-                            let chunk2 = Encoding.UTF8.GetBytes("data: second\n\n")
-                            let! _ = pipe.Writer.WriteAsync(chunk2, ct)
-                            let! _ = pipe.Writer.FlushAsync(ct)
-                            do! pipe.Writer.CompleteAsync()
-                        with ex ->
-                            do! pipe.Writer.CompleteAsync(ex)
-                    }
-                    let reply = new HttpResponseMessage(HttpStatusCode.OK)
-                    reply.Version <- HttpVersion.Version20
-                    reply.Content <- new StreamContent(pipe.Reader.AsStream())
-                    reply.Content.Headers.ContentType <- Headers.MediaTypeHeaderValue("text/event-stream")
-                    return reply
-                })
-            let relay = new OmpEgress.RelayHost(folder, recorder)
+        if not (OperatingSystem.IsWindows()) then
+            let folder = tempFolder ()
             try
-                do! relay.StartAsync(CancellationToken.None)
-                use client = unixClient relay.SocketPath
-                use req = new HttpRequestMessage(HttpMethod.Get, "http://egress.local/egress")
-                req.Headers.TryAddWithoutValidation(OmpEgress.TargetUrlHeader, "https://cloud.stencil.so/v1/stream") |> ignore
-                use! res = client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead)
-                use! stream = res.Content.ReadAsStreamAsync()
-                use reader = new StreamReader(stream, Encoding.UTF8)
+                let releaseSecond = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+                use recorder =
+                    new RecordingHandler(fun _ ct -> task {
+                        let pipe = new System.IO.Pipelines.Pipe()
+                        let _writer = task {
+                            try
+                                let chunk1 = Encoding.UTF8.GetBytes("data: first\n\n")
+                                let! _ = pipe.Writer.WriteAsync(chunk1, ct)
+                                let! _ = pipe.Writer.FlushAsync(ct)
+                                do! releaseSecond.Task.WaitAsync(ct)
+                                let chunk2 = Encoding.UTF8.GetBytes("data: second\n\n")
+                                let! _ = pipe.Writer.WriteAsync(chunk2, ct)
+                                let! _ = pipe.Writer.FlushAsync(ct)
+                                do! pipe.Writer.CompleteAsync()
+                            with ex ->
+                                do! pipe.Writer.CompleteAsync(ex)
+                        }
+                        let reply = new HttpResponseMessage(HttpStatusCode.OK)
+                        reply.Version <- HttpVersion.Version20
+                        reply.Content <- new StreamContent(pipe.Reader.AsStream())
+                        reply.Content.Headers.ContentType <- Headers.MediaTypeHeaderValue("text/event-stream")
+                        return reply
+                    })
+                let relay = new OmpEgress.RelayHost(folder, recorder)
+                try
+                    do! relay.StartAsync(CancellationToken.None)
+                    use client = unixClient relay.SocketPath
+                    use req = new HttpRequestMessage(HttpMethod.Get, "http://egress.local/egress")
+                    req.Headers.TryAddWithoutValidation(OmpEgress.TargetUrlHeader, "https://cloud.stencil.so/v1/stream") |> ignore
+                    use! res = client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead)
+                    use! stream = res.Content.ReadAsStreamAsync()
+                    use reader = new StreamReader(stream, Encoding.UTF8)
 
-                let! firstLine = reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5.0))
-                Assert.Equal("data: first", firstLine)
+                    let! firstLine = reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5.0))
+                    Assert.Equal("data: first", firstLine)
 
-                releaseSecond.SetResult(())
-                let! _ = reader.ReadLineAsync()
-                let! secondLine = reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5.0))
-                Assert.Equal("data: second", secondLine)
+                    releaseSecond.SetResult(())
+                    let! _ = reader.ReadLineAsync()
+                    let! secondLine = reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5.0))
+                    Assert.Equal("data: second", secondLine)
+                finally
+                    (relay :> IAsyncDisposable).DisposeAsync().AsTask().GetAwaiter().GetResult()
             finally
-                (relay :> IAsyncDisposable).DisposeAsync().AsTask().GetAwaiter().GetResult()
-        finally
-            if Directory.Exists(folder) then Directory.Delete(folder, true)
+                OmpWorker.deleteDirectoryBestEffort folder
     }
 
     [<Fact>]
     let ``Relay rejects invalid target URL and surfaces upstream transport errors`` () = task {
-        let folder = tempFolder ()
-        try
-            use recorder =
-                new RecordingHandler(fun _ _ -> task {
-                    return raise (HttpRequestException("synthetic upstream reset"))
-                })
-            let relay = new OmpEgress.RelayHost(folder, recorder)
+        if not (OperatingSystem.IsWindows()) then
+            let folder = tempFolder ()
             try
-                do! relay.StartAsync(CancellationToken.None)
-                use client = unixClient relay.SocketPath
+                use recorder =
+                    new RecordingHandler(fun _ _ -> task {
+                        return raise (HttpRequestException("synthetic upstream reset"))
+                    })
+                let relay = new OmpEgress.RelayHost(folder, recorder)
+                try
+                    do! relay.StartAsync(CancellationToken.None)
+                    use client = unixClient relay.SocketPath
 
-                use badReq = new HttpRequestMessage(HttpMethod.Get, "http://egress.local/egress")
-                badReq.Headers.TryAddWithoutValidation(OmpEgress.TargetUrlHeader, "file:///etc/passwd") |> ignore
-                use! badRes = client.SendAsync(badReq)
-                Assert.Equal(HttpStatusCode.BadRequest, badRes.StatusCode)
-                Assert.True(badRes.Headers.Contains(OmpEgress.ErrorHeader))
+                    use badReq = new HttpRequestMessage(HttpMethod.Get, "http://egress.local/egress")
+                    badReq.Headers.TryAddWithoutValidation(OmpEgress.TargetUrlHeader, "file:///etc/passwd") |> ignore
+                    use! badRes = client.SendAsync(badReq)
+                    Assert.Equal(HttpStatusCode.BadRequest, badRes.StatusCode)
+                    Assert.True(badRes.Headers.Contains(OmpEgress.ErrorHeader))
 
-                use failReq = new HttpRequestMessage(HttpMethod.Get, "http://egress.local/egress")
-                failReq.Headers.TryAddWithoutValidation(OmpEgress.TargetUrlHeader, "https://cloud.stencil.so/v1/fail") |> ignore
-                use! failRes = client.SendAsync(failReq)
-                Assert.Equal(HttpStatusCode.BadGateway, failRes.StatusCode)
-                Assert.Contains("synthetic upstream reset", failRes.Headers.GetValues(OmpEgress.ErrorHeader) |> Seq.head)
-                Assert.Equal(1L, relay.ErrorCount)
+                    use failReq = new HttpRequestMessage(HttpMethod.Get, "http://egress.local/egress")
+                    failReq.Headers.TryAddWithoutValidation(OmpEgress.TargetUrlHeader, "https://cloud.stencil.so/v1/fail") |> ignore
+                    use! failRes = client.SendAsync(failReq)
+                    Assert.Equal(HttpStatusCode.BadGateway, failRes.StatusCode)
+                    Assert.Contains("synthetic upstream reset", failRes.Headers.GetValues(OmpEgress.ErrorHeader) |> Seq.head)
+                    Assert.Equal(1L, relay.ErrorCount)
+                finally
+                    (relay :> IAsyncDisposable).DisposeAsync().AsTask().GetAwaiter().GetResult()
             finally
-                (relay :> IAsyncDisposable).DisposeAsync().AsTask().GetAwaiter().GetResult()
-        finally
-            if Directory.Exists(folder) then Directory.Delete(folder, true)
+                OmpWorker.deleteDirectoryBestEffort folder
     }

@@ -576,8 +576,18 @@ async function main() {
       error(err) { return chunkedResponse(remoteErrorResponse(err, "OMP request failed.", 502)); },
     });
     await chmod(socket, 0o600);
+    const watchParentStdin = process.env.ZPROXY_PARENT_STDIN === "1";
+    delete process.env.ZPROXY_PARENT_STDIN;
     process.on("SIGTERM", () => { void stop(); });
     process.on("SIGINT", () => { void stop(); });
+    if (watchParentStdin) {
+      process.stdin.resume();
+      process.stdin.unref?.();
+      const onParentEof = () => { void stop(); };
+      process.stdin.once("end", onParentEof);
+      process.stdin.once("close", onParentEof);
+      process.stdin.once("error", onParentEof);
+    }
     process.stdout.write("READY\n");
   } catch (error) {
     await app.close();

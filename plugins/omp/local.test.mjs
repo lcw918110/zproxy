@@ -6,6 +6,49 @@ import { createServer as createHttpServer } from "node:http";
 import { descriptorFor, normalizeOpenAIRequest, parseRecipe, serializeRecipe, shortToolId, supportsRawApi } from "./contract.mjs";
 import { decodeUpstream } from "./local-codec.mjs";
 import { readDecodeRequest, startLocal } from "./local.mjs";
+import { parseIpcEndpoint, shortTempRoot } from "./lib/worker-process.mjs";
+
+async function withLocalRig(prefix, fn, { forceTcp = process.platform === "win32" } = {}) {
+  const directory = await mkdtemp(join(shortTempRoot(), prefix));
+  const ipcToken = forceTcp ? "c".repeat(64) : undefined;
+  const spec = forceTcp ? "tcp://127.0.0.1:0" : join(directory, "local.sock");
+  const server = await startLocal(spec, ipcToken ? { ipcToken } : {});
+  const parsed = parseIpcEndpoint(server.endpoint);
+  const upstreams = [];
+  try {
+    const localFetch = (path, init = {}) => {
+      if (parsed.kind === "tcp") {
+        const headers = new Headers(init.headers ?? {});
+        if (!headers.has("x-zproxy-ipc-token")) headers.set("x-zproxy-ipc-token", ipcToken);
+        return fetch(`http://${parsed.host}:${parsed.port}${path}`, { ...init, headers });
+      }
+      return fetch(`http://localhost${path}`, { ...init, unix: parsed.path });
+    };
+    const listenCallback = async (httpServer) => {
+      upstreams.push(httpServer);
+      if (forceTcp) {
+        await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+        return `tcp://127.0.0.1:${httpServer.address().port}`;
+      }
+      const callbackPath = join(directory, `cb-${upstreams.length}.sock`);
+      await new Promise((resolve) => httpServer.listen(callbackPath, resolve));
+      return callbackPath;
+    };
+    const openRawSocket = () => (
+      parsed.kind === "tcp"
+        ? createConnection({ host: parsed.host, port: parsed.port })
+        : createConnection({ path: parsed.path })
+    );
+    const rawAuthHeader = ipcToken ? `X-Zproxy-Ipc-Token: ${ipcToken}\r\n` : "";
+    return await fn({ server, parsed, ipcToken, localFetch, listenCallback, openRawSocket, rawAuthHeader });
+  } finally {
+    await server.close();
+    for (const up of upstreams) {
+      await new Promise((resolve) => up.close(() => resolve()));
+    }
+    await rm(directory, { recursive: true, force: true });
+  }
+}
 
 const encoder = new TextEncoder();
 const chatRequest = { model: "requested-alias", messages: [{ role: "user", content: "Hello" }] };
@@ -308,53 +351,47 @@ describe("the narrow parser contract", () => {
 });
 
 test("Forge route rejects invalid envelopes without exposing input", async () => {
-  const directory = await mkdtemp(join(import.meta.dir, "forge-invalid-"));
-  const socket = join(directory, "local.sock");
-  const server = await startLocal(socket);
-  try {
+  await withLocalRig("zpl-inv-", async ({ localFetch }) => {
     for (const body of ["null", "[]", '{"secret":"secret-value"']) {
-      const response = await fetch("http://localhost/forge", { unix: socket, method: "POST", body });
+      const response = await localFetch("/forge", { method: "POST", body });
       expect(response.status).toBe(400);
       expect(await response.text()).not.toContain("secret-value");
     }
-    const missing = await fetch("http://localhost/forge", { unix: socket, method: "POST", body: "{}" });
+    const missing = await localFetch("/forge", { method: "POST", body: "{}" });
     expect(missing.status).toBe(400);
     expect((await missing.json()).error.message).toBe("Missing Forge callback.");
-  } finally { await server.close(); await rm(directory, { recursive: true, force: true }); }
+  });
 });
 
 test("Forge route retries through a private socket and preserves upstream errors", async () => {
-  const directory = await mkdtemp(join(import.meta.dir, "forge-local-"));
-  const socket = join(directory, "local.sock"), callback = join(directory, "callback.sock");
-  let attempts = 0, fault;
-  const usage = attempt => ({
-    prompt_tokens: 10 + attempt, completion_tokens: 7, total_tokens: 17 + attempt,
-    prompt_tokens_details: { cached_tokens: 5 }, completion_tokens_details: { reasoning_tokens: 4 },
-    cost: { input: 0.01, output: 0.02, total: 0.03 }, provider_extension: { attempt },
-  });
-  const upstream = createHttpServer((req, res) => {
-    const chunks = [];
-    req.on("data", chunk => chunks.push(chunk));
-    req.on("end", () => {
-      expect(req.url).toBe("/fixture");
-      JSON.parse(Buffer.concat(chunks).toString());
-      if (fault) {
-        res.writeHead(fault.status, { "content-type": "application/json" });
-        res.end(fault.body);
-        return;
-      }
-      attempts++;
-      const message = attempts === 1 ? { role: "assistant", content: "bare narration" }
-        : { role: "assistant", reasoning_content: "final thought", tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] };
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ choices: [{ message }], usage: usage(attempts) }));
+  await withLocalRig("zpl-loc-", async ({ localFetch, listenCallback }) => {
+    let attempts = 0, fault;
+    const usage = attempt => ({
+      prompt_tokens: 10 + attempt, completion_tokens: 7, total_tokens: 17 + attempt,
+      prompt_tokens_details: { cached_tokens: 5 }, completion_tokens_details: { reasoning_tokens: 4 },
+      cost: { input: 0.01, output: 0.02, total: 0.03 }, provider_extension: { attempt },
     });
-  });
-  await new Promise(resolve => upstream.listen(callback, resolve));
-  const server = await startLocal(socket);
-  try {
+    const upstream = createHttpServer((req, res) => {
+      const chunks = [];
+      req.on("data", chunk => chunks.push(chunk));
+      req.on("end", () => {
+        expect(req.url).toBe("/fixture");
+        JSON.parse(Buffer.concat(chunks).toString());
+        if (fault) {
+          res.writeHead(fault.status, { "content-type": "application/json" });
+          res.end(fault.body);
+          return;
+        }
+        attempts++;
+        const message = attempts === 1 ? { role: "assistant", content: "bare narration" }
+          : { role: "assistant", reasoning_content: "final thought", tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message }], usage: usage(attempts) }));
+      });
+    });
+    const callback = await listenCallback(upstream);
     const body = { model: "muse-code/model", messages: [{ role: "user", content: "hi" }], tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }] };
-    const send = () => fetch("http://localhost/forge", { unix: socket, method: "POST", headers: { "x-zproxy-forge-socket": callback, "x-zproxy-forge-id": "fixture" }, body: JSON.stringify(body) });
+    const send = () => localFetch("/forge", { method: "POST", headers: { "x-zproxy-forge-socket": callback, "x-zproxy-forge-id": "fixture" }, body: JSON.stringify(body) });
     const result = await send();
     expect(result.status).toBe(200);
     const completed = await result.json();
@@ -374,31 +411,28 @@ test("Forge route retries through a private socket and preserves upstream errors
     expect(invalid.status).toBe(502);
     expect((await invalid.json()).error.message).toBe("Invalid Forge request.");
     expect(attempts).toBe(2);
-  } finally { await server.close(); await new Promise(resolve => upstream.close(resolve)); await rm(directory, { recursive: true, force: true }); }
+  });
 });
 
 test("Forge route preserves reported usage and omits missing usage for text and tools", async () => {
-  const directory = await mkdtemp(join(import.meta.dir, "forge-usage-"));
-  const socket = join(directory, "local.sock"), callback = join(directory, "callback.sock");
-  const usage = {
-    prompt_tokens: 11, completion_tokens: 7, total_tokens: 18,
-    prompt_tokens_details: { cached_tokens: 5 }, completion_tokens_details: { reasoning_tokens: 4 },
-    cost: { input: 0.01, output: 0.02, total: 0.03 }, provider_extension: { kept: true },
-  };
-  let textMode = false, reportUsage = true;
-  const upstream = createHttpServer((req, res) => {
-    req.resume();
-    req.on("end", () => {
-      const message = textMode
-        ? { role: "assistant", tool_calls: [{ id: "call_1", type: "function", function: { name: "respond", arguments: '{"message":"hello"}' } }] }
-        : { role: "assistant", tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] };
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ choices: [{ message }], usage: reportUsage ? usage : undefined }));
+  await withLocalRig("zpl-usg-", async ({ localFetch, listenCallback }) => {
+    const usage = {
+      prompt_tokens: 11, completion_tokens: 7, total_tokens: 18,
+      prompt_tokens_details: { cached_tokens: 5 }, completion_tokens_details: { reasoning_tokens: 4 },
+      cost: { input: 0.01, output: 0.02, total: 0.03 }, provider_extension: { kept: true },
+    };
+    let textMode = false, reportUsage = true;
+    const upstream = createHttpServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        const message = textMode
+          ? { role: "assistant", tool_calls: [{ id: "call_1", type: "function", function: { name: "respond", arguments: '{"message":"hello"}' } }] }
+          : { role: "assistant", tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message }], usage: reportUsage ? usage : undefined }));
+      });
     });
-  });
-  await new Promise(resolve => upstream.listen(callback, resolve));
-  const server = await startLocal(socket);
-  try {
+    const callback = await listenCallback(upstream);
     for (const reported of [true, false]) {
       reportUsage = reported;
       for (const text of [true, false]) {
@@ -406,7 +440,7 @@ test("Forge route preserves reported usage and omits missing usage for text and 
         for (const stream of [false, true]) {
           const body = { model: "muse-code/model", messages: [{ role: "user", content: "hi" }], stream,
             tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }] };
-          const response = await fetch("http://localhost/forge", { unix: socket, method: "POST",
+          const response = await localFetch("/forge", { method: "POST",
             headers: { "x-zproxy-forge-socket": callback, "x-zproxy-forge-id": "fixture" }, body: JSON.stringify(body) });
           expect(response.status).toBe(200);
           if (stream) {
@@ -430,97 +464,87 @@ test("Forge route preserves reported usage and omits missing usage for text and 
         }
       }
     }
-  } finally { await server.close(); await new Promise(resolve => upstream.close(resolve)); await rm(directory, { recursive: true, force: true }); }
+  });
 });
 
 test("Forge route abort cancels the private inference request", async () => {
-  const directory = await mkdtemp(join(import.meta.dir, "forge-cancel-"));
-  const socket = join(directory, "local.sock"), callback = join(directory, "callback.sock");
-  const entered = Promise.withResolvers(), disconnected = Promise.withResolvers();
-  const upstream = createHttpServer((req, res) => {
-    req.resume();
-    req.on("end", () => entered.resolve());
-    res.on("close", () => disconnected.resolve());
-  });
-  await new Promise(resolve => upstream.listen(callback, resolve));
-  const server = await startLocal(socket);
-  try {
+  await withLocalRig("zpl-ab-", async ({ localFetch, listenCallback }) => {
+    const entered = Promise.withResolvers(), disconnected = Promise.withResolvers();
+    const upstream = createHttpServer((req, res) => {
+      req.resume();
+      req.on("end", () => entered.resolve());
+      res.on("close", () => disconnected.resolve());
+    });
+    const callback = await listenCallback(upstream);
     const controller = new AbortController();
-    const pending = fetch("http://localhost/forge", { unix: socket, method: "POST", signal: controller.signal,
+    const pending = localFetch("/forge", { method: "POST", signal: controller.signal,
       headers: { "x-zproxy-forge-socket": callback, "x-zproxy-forge-id": "fixture" },
       body: JSON.stringify({ model: "muse-code/model", messages: [{ role: "user", content: "hi" }], tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }] }) });
     await entered.promise;
     controller.abort();
     await expect(pending).rejects.toBeDefined();
     await Promise.race([disconnected.promise, Bun.sleep(2000).then(() => { throw new Error("Attempt not cancelled"); })]);
-  } finally { await server.close(); await new Promise(resolve => upstream.close(resolve)); await rm(directory, { recursive: true, force: true }); }
+  });
 });
 
 test("private HTTP IPC sends response bytes before request EOF", async () => {
-  const directory = await mkdtemp(join(import.meta.dir, "local-test-"));
-  const socketPath = join(directory, "local.sock");
-  let server;
-  try { server = await startLocal(socketPath); }
-  catch (error) { await rm(directory, { recursive: true, force: true }); throw error; }
-  const original = encoder.encode(JSON.stringify({ ...chatRequest, stream: true }));
-  const envelope = encoder.encode(JSON.stringify({ version: 1, path: "/v1/chat/completions", requestBytes: original.length, metadata: { decoder: "omp-response", version: 2, recipe: recipe("openai-completions", { streamMarkupHealingPattern: null }) }, status: 200, headers: [["content-type", "text/event-stream"]] }));
-  const length = Buffer.alloc(4);
-  length.writeUInt32BE(envelope.length);
-  const socket = createConnection({ path: socketPath });
-  const arrived = Promise.withResolvers();
-  const completed = Promise.withResolvers();
-  let response = "";
-  let sentTail = false;
-  const writeChunk = bytes => { socket.write(bytes.length.toString(16) + "\r\n"); socket.write(bytes); socket.write("\r\n"); };
-  const timer = setTimeout(() => { arrived.reject(new Error("No early IPC response.")); completed.reject(new Error("No complete IPC response.")); }, 5000);
-  completed.promise.catch(() => {});
-  socket.on("error", error => { arrived.reject(error); completed.reject(error); });
-  socket.on("data", chunk => {
-    response += chunk.toString();
-    if (response.includes('"content":"Hello"')) arrived.resolve(true);
-    if (sentTail && response.includes("data: [DONE]") && /\r\n0\r\n\r\n$/.test(response)) completed.resolve(true);
+  await withLocalRig("zpl-raw-", async ({ server, openRawSocket, rawAuthHeader }) => {
+    const original = encoder.encode(JSON.stringify({ ...chatRequest, stream: true }));
+    const envelope = encoder.encode(JSON.stringify({ version: 1, path: "/v1/chat/completions", requestBytes: original.length, metadata: { decoder: "omp-response", version: 2, recipe: recipe("openai-completions", { streamMarkupHealingPattern: null }) }, status: 200, headers: [["content-type", "text/event-stream"]] }));
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(envelope.length);
+    const socket = openRawSocket();
+    const arrived = Promise.withResolvers();
+    const completed = Promise.withResolvers();
+    let response = "";
+    let sentTail = false;
+    const writeChunk = bytes => { socket.write(bytes.length.toString(16) + "\r\n"); socket.write(bytes); socket.write("\r\n"); };
+    const timer = setTimeout(() => { arrived.reject(new Error("No early IPC response.")); completed.reject(new Error("No complete IPC response.")); }, 5000);
+    completed.promise.catch(() => {});
+    socket.on("error", error => { arrived.reject(error); completed.reject(error); });
+    socket.on("data", chunk => {
+      response += chunk.toString();
+      if (response.includes('"content":"Hello"')) arrived.resolve(true);
+      if (sentTail && response.includes("data: [DONE]") && /\r\n0\r\n\r\n$/.test(response)) completed.resolve(true);
+    });
+    try {
+      await new Promise((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject); });
+      socket.write(`POST /decode HTTP/1.1\r\nHost: localhost\r\n${rawAuthHeader}Content-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n`);
+      writeChunk(Buffer.concat([length, envelope, original, Buffer.from(sse(chatEvents.slice(0, 1)))]));
+      expect(await arrived.promise).toBe(true);
+      expect(response).toContain("Transfer-Encoding: chunked");
+      sentTail = true;
+      writeChunk(Buffer.from(sse(chatEvents.slice(1))));
+      socket.write("0\r\n\r\n");
+      expect(await completed.promise).toBe(true);
+      expect(response).toContain("Hello");
+    } finally {
+      clearTimeout(timer);
+      socket.destroy();
+      server.stop(true);
+    }
   });
-  try {
-    await new Promise((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject); });
-    socket.write("POST /decode HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n");
-    writeChunk(Buffer.concat([length, envelope, original, Buffer.from(sse(chatEvents.slice(0, 1)))]));
-    expect(await arrived.promise).toBe(true);
-    expect(response).toContain("Transfer-Encoding: chunked");
-    sentTail = true;
-    writeChunk(Buffer.from(sse(chatEvents.slice(1))));
-    socket.write("0\r\n\r\n");
-    expect(await completed.promise).toBe(true);
-    expect(response).toContain("Hello");
-  } finally {
-    clearTimeout(timer);
-    socket.destroy();
-    server.stop(true);
-    await rm(directory, { recursive: true, force: true });
-  }
 });
 
 test("local /decode streams a fifth Muse response without waiting for the first four", async () => {
-  const directory = await mkdtemp(join(import.meta.dir, "local-concurrent-"));
-  const socketPath = join(directory, "local.sock");
-  const server = await startLocal(socketPath);
-  const request = { ...chatRequest, model: "muse-code/fixture", stream: true };
-  const original = encoder.encode(JSON.stringify(request));
-  const envelope = encoder.encode(JSON.stringify({
-    version: 1, path: "/v1/chat/completions", requestBytes: original.length,
-    metadata: { decoder: "omp-response", version: 2, recipe: recipe("openai-responses") },
-    status: 200, headers: [["content-type", "text/event-stream"]],
-  }));
-  const length = Buffer.alloc(4);
-  length.writeUInt32BE(envelope.length);
-  const prefix = Buffer.concat([length, envelope, original]);
-  const wire = encoder.encode(sse(responseEvents));
-  const send = signal => {
-    let input;
-    const body = new ReadableStream({ start(controller) { input = controller; controller.enqueue(prefix); } });
-    return fetch("http://localhost/decode", { unix: socketPath, method: "POST", body, signal })
-      .then(response => ({ response, end() { input.enqueue(wire); input.close(); } }));
-  };
-  try {
+  await withLocalRig("zpl-con-", async ({ localFetch }) => {
+    const request = { ...chatRequest, model: "muse-code/fixture", stream: true };
+    const original = encoder.encode(JSON.stringify(request));
+    const envelope = encoder.encode(JSON.stringify({
+      version: 1, path: "/v1/chat/completions", requestBytes: original.length,
+      metadata: { decoder: "omp-response", version: 2, recipe: recipe("openai-responses") },
+      status: 200, headers: [["content-type", "text/event-stream"]],
+    }));
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(envelope.length);
+    const prefix = Buffer.concat([length, envelope, original]);
+    const wire = encoder.encode(sse(responseEvents));
+    const send = signal => {
+      let input;
+      const body = new ReadableStream({ start(controller) { input = controller; controller.enqueue(prefix); } });
+      return localFetch("/decode", { method: "POST", body, signal })
+        .then(response => ({ response, end() { input.enqueue(wire); input.close(); } }));
+    };
     const deadline = AbortSignal.timeout(2500);
     const firstFour = await Promise.all(Array.from({ length: 4 }, () => send(deadline)));
     expect(firstFour.every(item => item.response.status === 200)).toBe(true);
@@ -536,10 +560,7 @@ test("local /decode streams a fifth Muse response without waiting for the first 
     for (const item of firstFour.slice(1)) {
       expect(await item.response.text()).toContain("Hello");
     }
-  } finally {
-    await server.close();
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 });
 
 test("local /request and /decode preserve real status and redacted error bodies", async () => {
@@ -555,22 +576,71 @@ test("local /request and /decode preserve real status and redacted error bodies"
   expect(extractErrorText(JSON.stringify({ error: { message: "outer", detail: JSON.stringify({ error: { message: "inner for a@b.com" } }) } })))
     .toBe("inner for ***");
 
-  const directory = await mkdtemp(join(import.meta.dir, "local-err-"));
-  const socketPath = join(directory, "local.sock");
-  let server;
-  try {
-    server = await startLocal(socketPath);
+  await withLocalRig("zpl-err-", async ({ localFetch }) => {
     // Errors without an HTTP status default to 502 rather than 400.
-    const badRes = await fetch("http://localhost/decode", {
-      unix: socketPath, method: "POST", body: new Uint8Array([0, 0, 0, 0]),
+    const badRes = await localFetch("/decode", {
+      method: "POST", body: new Uint8Array([0, 0, 0, 0]),
     });
     expect(badRes.status).toBe(502);
     const badBody = await badRes.json();
     expect(badBody.error.message).toContain("envelope size");
-  } finally {
-    await server?.close();
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
+});
+
+test("authenticated loopback TCP local worker enforces capability token and forwards callback token", async () => {
+  await withLocalRig("zpl-tcp-", async ({ parsed, ipcToken, localFetch, listenCallback }) => {
+    expect(parsed.kind).toBe("tcp");
+    const unauth = await fetch(`http://${parsed.host}:${parsed.port}/forge`, { method: "POST", body: "{}" });
+    expect(unauth.status).toBe(403);
+    const wrong = await fetch(`http://${parsed.host}:${parsed.port}/forge`, {
+      method: "POST",
+      headers: { "x-zproxy-ipc-token": "d".repeat(64) },
+      body: "{}",
+    });
+    expect(wrong.status).toBe(403);
+
+    const badCallback = await localFetch("/forge", {
+      method: "POST",
+      headers: {
+        "x-zproxy-ipc-token": ipcToken,
+        "x-zproxy-forge-socket": "tcp://0.0.0.0:1234",
+        "x-zproxy-forge-id": "e".repeat(32),
+      },
+      body: JSON.stringify({ model: "muse-code/model", messages: [{ role: "user", content: "hi" }], tools: [] }),
+    });
+    expect(badCallback.status).toBe(400);
+
+    const correlationCapability = "e".repeat(32);
+    let receivedCallbackUrl = null;
+    const upstream = createHttpServer((req, res) => {
+      receivedCallbackUrl = req.url;
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          choices: [{ message: { role: "assistant", tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] } }],
+        }));
+      });
+    });
+    const callbackEndpoint = await listenCallback(upstream);
+    const response = await localFetch("/forge", {
+      method: "POST",
+      headers: {
+        "x-zproxy-ipc-token": ipcToken,
+        "x-zproxy-forge-socket": callbackEndpoint,
+        "x-zproxy-forge-id": correlationCapability,
+      },
+      body: JSON.stringify({
+        model: "muse-code/model",
+        messages: [{ role: "user", content: "hi" }],
+        tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } }],
+      }),
+    });
+    expect(response.status).toBe(200);
+    expect(receivedCallbackUrl).toBe("/" + correlationCapability);
+    const payload = await response.json();
+    expect(payload.choices[0].message.tool_calls[0].function.name).toBe("lookup");
+  }, { forceTcp: true });
 });
 
 describe("muse-code / openai-responses unified OMP IR pipeline", () => {
@@ -907,8 +977,11 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
 
   test("an unwritable trace directory does not affect a completion", async () => {
     const prior = process.env.ZPROXY_OMP_TRACE, priorDir = process.env.ZPROXY_OMP_TRACE_DIR;
+    const blockerDir = await mkdtemp(join(shortTempRoot(), "zpx-trace-blk-"));
+    const blocker = join(blockerDir, "not-a-dir-blocker");
+    await Bun.write(blocker, "file");
     process.env.ZPROXY_OMP_TRACE = "1";
-    process.env.ZPROXY_OMP_TRACE_DIR = "/dev/null/not-a-directory";
+    process.env.ZPROXY_OMP_TRACE_DIR = join(blocker, "not-a-directory");
     try {
       const response = await raw("openai-completions", sse(chatEvents));
       expect(response.status).toBe(200);
@@ -916,6 +989,7 @@ describe("muse-code / openai-responses unified OMP IR pipeline", () => {
     } finally {
       if (prior === undefined) delete process.env.ZPROXY_OMP_TRACE; else process.env.ZPROXY_OMP_TRACE = prior;
       if (priorDir === undefined) delete process.env.ZPROXY_OMP_TRACE_DIR; else process.env.ZPROXY_OMP_TRACE_DIR = priorDir;
+      await rm(blockerDir, { recursive: true, force: true });
     }
   });
 

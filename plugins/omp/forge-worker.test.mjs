@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
-import { createForgeWorker } from "./forge-worker.mjs";
+import { createForgeWorker, selectBootstrapPythonPrefix } from "./forge-worker.mjs";
+import { shortTempRoot } from "./lib/worker-process.mjs";
 import { readdir, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const tool = name => ({ type: "function", function: { name, parameters: { type: "object", properties: {} } } });
@@ -145,16 +145,19 @@ test("unknown calls exhaust three retries and return fallback", async () => {
 });
 
 test("socket directory is private and removed on close", async () => {
-  const before = new Set(await readdir(tmpdir()));
+  const tempRoot = shortTempRoot();
+  const before = new Set(await readdir(tempRoot));
   const worker = createForgeWorker();
   let folder;
   try {
     await worker.runForge({ request: request(), infer: async () => call("lookup") });
-    const created = (await readdir(tmpdir())).filter(name => name.startsWith("zpf-") && !before.has(name));
+    const created = (await readdir(tempRoot)).filter(name => name.startsWith("zpf-") && !before.has(name));
     expect(created.length).toBe(1);
-    folder = join(tmpdir(), created[0]);
-    expect((await stat(folder)).mode & 0o777).toBe(0o700);
-    expect((await stat(join(folder, "forge.sock"))).mode & 0o777).toBe(0o600);
+    folder = join(tempRoot, created[0]);
+    if (process.platform !== "win32") {
+      expect((await stat(folder)).mode & 0o777).toBe(0o700);
+      expect((await stat(join(folder, "forge.sock"))).mode & 0o777).toBe(0o600);
+    }
   } finally { await worker.close(); }
   await expect(stat(folder)).rejects.toBeDefined();
 });
@@ -204,4 +207,60 @@ test("allows more than 32 concurrent in-flight requests", async () => {
       expect(result.response.choices[0].message.tool_calls[0].function.name).toBe("lookup");
     }
   } finally { await worker.close(); }
+});
+
+test("runs multi-turn Forge inference over capability-authenticated loopback TCP", async () => {
+  const worker = createForgeWorker({ transport: "tcp" });
+  try {
+    const bodies = [];
+    const result = await worker.runForge({
+      request: request(),
+      infer: async body => {
+        bodies.push(body);
+        return bodies.length === 1 ? text("bare text first") : call("lookup", "{}", "tcp thought");
+      },
+    });
+    expect(bodies.length).toBe(2);
+    expect(result.response.choices[0].message.tool_calls[0].function.name).toBe("lookup");
+    expect(result.response.choices[0].message.reasoning_content).toBe("tcp thought");
+  } finally {
+    await worker.close();
+  }
+});
+
+test("selectBootstrapPythonPrefix resolves Python >= 3.12 across macOS launchd, Windows stubs, and overrides", () => {
+  // 1. Explicit ZPROXY_PYTHON wins unconditionally.
+  expect(selectBootstrapPythonPrefix({
+    env: { ZPROXY_PYTHON: "/custom/python3.13" },
+    platform: "darwin",
+    exists: () => false,
+    which: () => null,
+    probe: () => false,
+  })).toEqual(["/custom/python3.13"]);
+
+  // 2. macOS launchd minimal PATH where /usr/bin/python3 is 3.9.6 and /opt/homebrew/bin/python3 is 3.15.
+  expect(selectBootstrapPythonPrefix({
+    env: { PATH: "/usr/bin:/bin" },
+    platform: "darwin",
+    bundledPython: "/bundle/forge/python/bin/python3",
+    venvPython: "/bundle/forge/venv/bin/python",
+    exists: (p) => p === "/opt/homebrew/bin/python3",
+    which: (name) => (name === "python3" ? "/usr/bin/python3" : null),
+    probe: (prefix) => prefix[0] === "/opt/homebrew/bin/python3",
+  })).toEqual(["/opt/homebrew/bin/python3"]);
+
+  // 3. Windows skips 0-byte WindowsApps Store stub and old Python 3.10 in favor of py.exe -3.13.
+  const stub = "C:\\Users\\demo\\AppData\\Local\\Microsoft\\WindowsApps\\python.exe";
+  const oldPy = "C:\\Python310\\python.exe";
+  const pyLauncher = "C:\\Windows\\py.exe";
+  expect(selectBootstrapPythonPrefix({
+    env: { SystemRoot: "C:\\Windows" },
+    platform: "win32",
+    bundledPython: null,
+    venvPython: null,
+    exists: (p) => p === pyLauncher,
+    stat: (p) => ({ size: p === stub ? 0 : 4096 }),
+    which: (name) => (name === "python" ? stub : name === "python3" ? oldPy : null),
+    probe: (prefix) => prefix[0] === pyLauncher && (prefix[1] === "-3.13" || prefix[1] === "-3"),
+  })).toEqual([pyLauncher, "-3.13"]);
 });

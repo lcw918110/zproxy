@@ -2,14 +2,19 @@
 // The local worker has no account store, upstream URL, or network fetch path.
 import { chmod, lstat, unlink } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { resolve } from "node:path";
 import { decodeUpstream, errorResponse, jsonResponse } from "./local-codec.mjs";
 import { extractErrorText, MAX_ERROR_DETAIL_CHARS } from "./lib/errors.mjs";
 import { createPrefixReader, readLengthPrefixedJson } from "./lib/decode-frame.mjs";
 import { PRIVATE_HEADERS } from "./lib/headers.mjs";
+import {
+  IPC_TOKEN_ENV,
+  IPC_TOKEN_HEADER,
+  parseIpcEndpoint,
+  verifyIpcToken,
+} from "./lib/worker-process.mjs";
 import { ipcResponse } from "./ipc-response.mjs";
 import { createForgeWorker } from "./forge-worker.mjs";
-import { request as unixRequest } from "node:http";
+import { request as httpRequest } from "node:http";
 import { createTrace } from "./trace.mjs";
 
 const MAX_ENVELOPE = 65536;
@@ -38,13 +43,19 @@ export async function readDecodeRequest(request) {
   }
 }
 
-export async function startLocal(socket, { reasoningOrder = false, onShutdown } = {}) {
-  socket = resolve(socket);
-  try {
-    const existing = await lstat(socket);
-    if (!existing.isSocket()) throw new Error("The local socket path is not a socket.");
-    await unlink(socket);
-  } catch (error) { if (error.code !== "ENOENT") throw error; }
+export async function startLocal(socket, { reasoningOrder = false, ipcToken, onShutdown } = {}) {
+  const endpoint = parseIpcEndpoint(socket, { allowZeroPort: true });
+  if (endpoint.kind === "tcp") {
+    if (typeof ipcToken !== "string" || ipcToken.length < 32) {
+      throw new Error("Loopback TCP local worker requires a 256-bit IPC token.");
+    }
+  } else {
+    try {
+      const existing = await lstat(endpoint.path);
+      if (!existing.isSocket()) throw new Error("The local socket path is not a socket.");
+      await unlink(endpoint.path);
+    } catch (error) { if (error.code !== "ENOENT") throw error; }
+  }
   let stopping = false;
   const forge = createForgeWorker();
   const stop = async failed => {
@@ -74,6 +85,9 @@ export async function startLocal(socket, { reasoningOrder = false, onShutdown } 
         const callback = request.headers.get(PRIVATE_HEADERS.FORGE_SOCKET);
         const correlation = request.headers.get(PRIVATE_HEADERS.FORGE_ID);
         if (!callback || !correlation) return errorResponse("Missing Forge callback.", 400);
+        let callbackEndpoint;
+        try { callbackEndpoint = parseIpcEndpoint(callback); }
+        catch { return errorResponse("Invalid Forge callback endpoint.", 400); }
         trace = createTrace("local-forge");
         let failure;
         // Never log the callback capability, payload, transport error text, or provider credentials.
@@ -86,7 +100,10 @@ export async function startLocal(socket, { reasoningOrder = false, onShutdown } 
             if (!signal?.aborted) console.error(`zproxy-omp forge callback id=${diagnostic} attempt=${number} code=${kind}${status === undefined ? "" : ` status=${status}`}`);
             reject(new Error("Inference callback failed."));
           };
-          const outbound = unixRequest({ socketPath: callback, path: "/" + correlation, method: "POST", headers: { "content-type": "application/json" }, signal }, response => {
+          const transportTarget = callbackEndpoint.kind === "tcp"
+            ? { host: callbackEndpoint.host, port: callbackEndpoint.port }
+            : { socketPath: callbackEndpoint.path };
+          const outbound = httpRequest({ ...transportTarget, path: "/" + correlation, method: "POST", headers: { "content-type": "application/json" }, signal }, response => {
             const chunks = []; let length = 0;
             response.on("data", chunk => {
               length += chunk.length;
@@ -140,22 +157,64 @@ export async function startLocal(socket, { reasoningOrder = false, onShutdown } 
       return errorResponse(message, status, detail);
     }
   };
-  const server = Bun.serve({
-    unix: socket, idleTimeout: 0, maxRequestBodySize: MAX_REQUEST + MAX_ENVELOPE + 128 * 1024 * 1024 + 4,
-    fetch: async request => ipcResponse(await handle(request)),
-  });
-  await chmod(socket, 0o600);
-  return { stop() { void stop(false); }, close: () => stop(false) };
+  const maxBody = MAX_REQUEST + MAX_ENVELOPE + 128 * 1024 * 1024 + 4;
+  const fetchWithAuth = async request => {
+    if (ipcToken !== undefined && !verifyIpcToken(ipcToken, request.headers.get(IPC_TOKEN_HEADER))) {
+      return ipcResponse(errorResponse("Forbidden.", 403));
+    }
+    return ipcResponse(await handle(request));
+  };
+  const server = endpoint.kind === "tcp"
+    ? Bun.serve({ hostname: endpoint.host, port: endpoint.port, idleTimeout: 0, maxRequestBodySize: maxBody, fetch: fetchWithAuth })
+    : Bun.serve({ unix: endpoint.path, idleTimeout: 0, maxRequestBodySize: maxBody, fetch: fetchWithAuth });
+  if (endpoint.kind === "unix" && process.platform !== "win32") {
+    await chmod(endpoint.path, 0o600);
+  }
+  const boundEndpoint = endpoint.kind === "tcp"
+    ? `tcp://${endpoint.host}:${server.port}`
+    : endpoint.path;
+  return { endpoint: boundEndpoint, stop() { void stop(false); }, close: () => stop(false) };
 }
 
 if (import.meta.main) {
+  const mainIpcToken = process.env[IPC_TOKEN_ENV];
+  delete process.env[IPC_TOKEN_ENV];
+  const rawParentPid = process.env.ZPROXY_PARENT_PID;
+  delete process.env.ZPROXY_PARENT_PID;
+  const parentPid = rawParentPid && /^\d+$/.test(rawParentPid) ? Number(rawParentPid) : 0;
+  const watchParentStdin = process.env.ZPROXY_PARENT_STDIN === "1";
+  delete process.env.ZPROXY_PARENT_STDIN;
   const args = process.argv.slice(2);
   if (args.length < 2 || args[0] !== "--socket" || args.some((value, index) => index > 1 && value !== "--reasoning-order")) {
     throw new Error("Usage: bun local.mjs --socket PATH [--reasoning-order]");
   }
   // Fail closed if a future OMP adapter bypasses the explicit one-response hook.
   globalThis.fetch = async () => { throw new Error("Network fetch is disabled in the local OMP worker."); };
-  const server = await startLocal(args[1], { reasoningOrder: args.includes("--reasoning-order"), onShutdown: failed => process.exit(failed ? 1 : 0) });
-  process.stdout.write("READY\n");
+  const server = await startLocal(args[1], {
+    reasoningOrder: args.includes("--reasoning-order"),
+    ipcToken: mainIpcToken,
+    onShutdown: failed => process.exit(failed ? 1 : 0),
+  });
+  process.stdout.write(args[1].startsWith("tcp://") ? `READY ${server.endpoint}\n` : "READY\n");
   for (const name of ["SIGTERM", "SIGINT"]) process.on(name, () => { void server.close(); });
+  if (watchParentStdin) {
+    process.stdin.resume();
+    process.stdin.unref?.();
+    const onParentEof = () => { void server.close(); };
+    process.stdin.once("end", onParentEof);
+    process.stdin.once("close", onParentEof);
+    process.stdin.once("error", onParentEof);
+  }
+  if (parentPid > 1) {
+    const watchdog = setInterval(() => {
+      try { process.kill(parentPid, 0); }
+      catch (err) {
+        if (err && err.code === "ESRCH") {
+          clearInterval(watchdog);
+          void server.close();
+        }
+      }
+    }, 1500);
+    watchdog.unref();
+  }
 }

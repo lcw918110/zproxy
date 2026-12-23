@@ -1,6 +1,16 @@
 // Validation and normalization for the server-side remote OMP configuration.
 
-import { dirname, resolve } from "node:path";
+import { dirname, posix, resolve } from "node:path";
+
+function resolveConfigPath(base, target) {
+  if (target.startsWith("/")) return posix.normalize(target);
+  if (typeof base === "string" && base.startsWith("/")) return posix.resolve(base, target);
+  return resolve(base, target);
+}
+
+function resolveSiblingPath(filePath, leaf) {
+  return filePath.startsWith("/") ? posix.resolve(posix.dirname(filePath), leaf) : resolve(dirname(filePath), leaf);
+}
 
 const utf8 = new TextEncoder();
 
@@ -93,11 +103,11 @@ export function validateConfig(value, base = process.cwd()) {
   }
   const config = { ...value };
   for (const key of ["authDatabase", "modelsFile", "modelCache", "shimsConfig"]) {
-    if (config[key] !== undefined) config[key] = resolve(base, plain(config[key], 4096, key));
+    if (config[key] !== undefined) config[key] = resolveConfigPath(base, plain(config[key], 4096, key));
   }
   if (!config.authDatabase) throw new Error("authDatabase is required on the server.");
-  config.modelsFile ??= resolve(dirname(config.authDatabase), "models.yml");
-  config.modelCache ??= resolve(dirname(config.authDatabase), "models.db");
+  config.modelsFile ??= resolveSiblingPath(config.authDatabase, "models.yml");
+  config.modelCache ??= resolveSiblingPath(config.authDatabase, "models.db");
   config.aliases ??= {};
   if (
     !config.aliases ||
@@ -168,7 +178,7 @@ export function validateConfig(value, base = process.cwd()) {
       }
     }
     if (gw.proxy !== undefined && gw.proxy !== "") plain(gw.proxy, 1024, "geminiWeb.proxy");
-    if (gw.binary !== undefined) gw.binary = resolve(base, plain(gw.binary, 4096, "geminiWeb.binary"));
+    if (gw.binary !== undefined) gw.binary = resolveConfigPath(base, plain(gw.binary, 4096, "geminiWeb.binary"));
     config.geminiWeb = gw;
   }
   if (config.geminiRemote !== undefined && typeof config.geminiRemote !== "boolean") {
@@ -197,7 +207,7 @@ export function validateConfig(value, base = process.cwd()) {
       }
     }
     if (gr.proxy !== undefined && gr.proxy !== "") validateProxyUrl(gr.proxy, "geminiRemote.proxy");
-    if (gr.binary !== undefined) gr.binary = resolve(base, plain(gr.binary, 4096, "geminiRemote.binary"));
+    if (gr.binary !== undefined) gr.binary = resolveConfigPath(base, plain(gr.binary, 4096, "geminiRemote.binary"));
     if (gr.clientId !== undefined) plain(gr.clientId, 512, "geminiRemote.clientId");
     if (gr.clientSecret !== undefined) plain(gr.clientSecret, 512, "geminiRemote.clientSecret");
     config.geminiRemote = gr;

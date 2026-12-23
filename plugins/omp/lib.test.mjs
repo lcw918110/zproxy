@@ -77,7 +77,11 @@ import {
 } from "./lib/usage.mjs";
 import {
   createPrivateSocketProcess,
+  parseIpcEndpoint,
+  readWorkerJson,
+  shortTempRoot,
   unixHttpRequest,
+  verifyIpcToken,
 } from "./lib/worker-process.mjs";
 import {
   buildXmlDialectContext,
@@ -1102,148 +1106,183 @@ describe("lib/worker-process.mjs", () => {
     }
   });
 
-  test("createPrivateSocketProcess + unixHttpRequest isolate env, enforce 0700 dir, stream/abort over UDS, and clean up", async () => {
+  test("createPrivateSocketProcess + unixHttpRequest isolate env, enforce transport auth/permissions, stream/abort, and clean up across UDS and loopback TCP", async () => {
     const prevSecret = process.env.ZPROXY_SECRET_TEST_LEAK;
     const prevAllowed = process.env.ZPROXY_ALLOW_TEST_VAR;
     process.env.ZPROXY_SECRET_TEST_LEAK = "top-secret-must-not-leak";
     process.env.ZPROXY_ALLOW_TEST_VAR = "allowed-value-123";
 
     const workerScript = `
+      import { timingSafeEqual } from "node:crypto";
       const socket = process.argv[1];
-      const server = Bun.serve({
-        unix: socket,
-        async fetch(req) {
-          const url = new URL(req.url);
-          if (url.pathname === "/env") {
-            return new Response(JSON.stringify({
-              leak: process.env.ZPROXY_SECRET_TEST_LEAK ?? null,
-              allowed: process.env.ZPROXY_ALLOW_TEST_VAR ?? null,
-              tmpdir: process.env.TMPDIR ?? null,
-            }), {
-              status: 200,
-              headers: {
-                "content-type": "application/json",
-                "cache-control": "no-store",
-                "retry-after": "7",
-                "authorization": "Bearer leaked-from-worker",
-                "set-cookie": "sid=leaked",
-                "x-internal-only": "drop-me",
-              },
-            });
-          }
-          if (url.pathname === "/echo") {
-            const text = await req.text();
-            return new Response(text, { status: 200, headers: { "content-type": "text/plain" } });
-          }
-          if (url.pathname === "/stream") {
-            let timer;
-            return new Response(new ReadableStream({
-              start(controller) {
-                controller.enqueue(new TextEncoder().encode("first-chunk\\n"));
-                timer = setInterval(() => {
-                  try { controller.enqueue(new TextEncoder().encode("tick\\n")); } catch {}
-                }, 200);
-              },
-              cancel() { clearInterval(timer); },
-            }), { status: 200, headers: { "content-type": "text/event-stream" } });
-          }
-          if (url.pathname === "/crash") {
-            setTimeout(() => process.exit(2), 10);
-            return new Response("bye", { status: 200 });
-          }
-          return new Response("not found", { status: 404 });
-        },
-      });
+      const expectedToken = process.env.ZPROXY_IPC_TOKEN || "";
+      delete process.env.ZPROXY_IPC_TOKEN;
+      const isTcp = socket.startsWith("tcp://");
+      const checkAuth = (req) => {
+        if (!isTcp) return true;
+        const actual = req.headers.get("x-zproxy-ipc-token") || "";
+        if (!expectedToken || actual.length !== expectedToken.length) return false;
+        return timingSafeEqual(Buffer.from(expectedToken), Buffer.from(actual));
+      };
+      const handler = async (req) => {
+        if (!checkAuth(req)) return new Response("forbidden", { status: 403 });
+        const url = new URL(req.url);
+        if (url.pathname === "/env") {
+          return new Response(JSON.stringify({
+            leak: process.env.ZPROXY_SECRET_TEST_LEAK ?? null,
+            tokenDeleted: process.env.ZPROXY_IPC_TOKEN ?? null,
+            allowed: process.env.ZPROXY_ALLOW_TEST_VAR ?? null,
+            tmpdir: process.env.TMPDIR ?? null,
+          }), {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "cache-control": "no-store",
+              "retry-after": "7",
+              "authorization": "Bearer leaked-from-worker",
+              "set-cookie": "sid=leaked",
+              "x-internal-only": "drop-me",
+            },
+          });
+        }
+        if (url.pathname === "/echo") {
+          const text = await req.text();
+          return new Response(text, { status: 200, headers: { "content-type": "text/plain" } });
+        }
+        if (url.pathname === "/stream") {
+          let timer;
+          return new Response(new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("first-chunk\\n"));
+              timer = setInterval(() => {
+                try { controller.enqueue(new TextEncoder().encode("tick\\n")); } catch {}
+              }, 200);
+            },
+            cancel() { clearInterval(timer); },
+          }), { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        if (url.pathname === "/crash") {
+          setTimeout(() => process.exit(2), 10);
+          return new Response("bye", { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      };
+      const server = isTcp
+        ? Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler })
+        : Bun.serve({ unix: socket, fetch: handler });
       process.stderr.write("worker-stderr-boot\\n");
-      process.stdout.write("READY\\n");
+      process.stdout.write(isTcp ? \`READY tcp://127.0.0.1:\${server.port}\\n\` : "READY\\n");
       process.on("SIGTERM", () => { server.stop(true); process.exit(0); });
     `;
 
-    const stderrChunks = [];
-    const proc = createPrivateSocketProcess({
-      prefix: "zpt-ok-",
-      socketName: "unit.sock",
-      buildCommand: ({ socketPath }) => [process.execPath, "-e", workerScript, socketPath],
-      envAllowlist: ["PATH", "ZPROXY_ALLOW_TEST_VAR"],
-      onStderr(chunk) { stderrChunks.push(typeof chunk === "string" ? chunk : decoder.decode(chunk)); },
-      name: "test-worker",
-    });
-    activeWorkers.push(proc);
-
+    const transports = process.platform === "win32" ? ["tcp"] : ["unix", "tcp"];
     try {
-      expect(proc.started).toBe(false);
-      expect(proc.running).toBe(false);
+      expect(verifyIpcToken("a".repeat(64), "a".repeat(64))).toBe(true);
+      expect(verifyIpcToken("a".repeat(64), "b".repeat(64))).toBe(false);
+      expect(verifyIpcToken("short", "short")).toBe(false);
+      expect(parseIpcEndpoint("tcp://127.0.0.1:4321")).toEqual({ kind: "tcp", host: "127.0.0.1", port: 4321 });
 
-      const socketPath = await proc.start();
-      expect(proc.started).toBe(true);
-      expect(proc.running).toBe(true);
-      // Idempotent start returns the same socket path.
-      expect(await proc.start()).toBe(socketPath);
+      for (const transport of transports) {
+        const stderrChunks = [];
+        const proc = createPrivateSocketProcess({
+          prefix: `zpt-${transport}-`,
+          socketName: "unit.sock",
+          transport,
+          buildCommand: ({ socketPath }) => [process.execPath, "-e", workerScript, socketPath],
+          envAllowlist: ["PATH", "ZPROXY_ALLOW_TEST_VAR"],
+          onStderr(chunk) { stderrChunks.push(typeof chunk === "string" ? chunk : decoder.decode(chunk)); },
+          name: `test-worker-${transport}`,
+        });
+        activeWorkers.push(proc);
 
-      const folder = dirname(socketPath);
-      expect(statSync(folder).mode & 0o777).toBe(0o700);
+        expect(proc.started).toBe(false);
+        expect(proc.running).toBe(false);
 
-      // GET /env verifies allowlisted env, private TMPDIR, and safe response header filtering.
-      const envResp = await unixHttpRequest(socketPath, "/env", { method: "GET" });
-      expect(envResp.status).toBe(200);
-      expect(envResp.headers.get("content-type")).toBe("application/json");
-      expect(envResp.headers.get("cache-control")).toBe("no-store");
-      expect(envResp.headers.get("retry-after")).toBe("7");
-      expect(envResp.headers.has("authorization")).toBe(false);
-      expect(envResp.headers.has("set-cookie")).toBe(false);
-      expect(envResp.headers.has("x-internal-only")).toBe(false);
-      expect(await envResp.json()).toEqual({
-        leak: null,
-        allowed: "allowed-value-123",
-        tmpdir: folder,
-      });
+        const endpoint = await proc.start();
+        expect(proc.started).toBe(true);
+        expect(proc.running).toBe(true);
+        expect(await proc.start()).toBe(endpoint);
+        const ipcToken = proc.ipcToken;
 
-      // POST /echo with streaming request body.
-      const bodyStream = chunkedStream([bytesOf("hello "), bytesOf("世界")]).stream;
-      const echoResp = await unixHttpRequest(socketPath, "/echo", {
-        method: "POST",
-        body: bodyStream,
-        headers: { "content-type": "text/plain" },
-      });
-      expect(echoResp.status).toBe(200);
-      expect(await echoResp.text()).toBe("hello 世界");
+        if (transport === "tcp") {
+          expect(endpoint).toMatch(/^tcp:\/\/127\.0\.0\.1:\d+$/);
+          expect(typeof ipcToken).toBe("string");
+          expect(ipcToken.length).toBe(64);
+          const unauthResp = await unixHttpRequest(endpoint, "/env", { method: "GET" });
+          expect(unauthResp.status).toBe(403);
+        } else {
+          expect(ipcToken).toBeUndefined();
+        }
 
-      // Streaming response + mid-stream abort cancellation.
-      const ac = new AbortController();
-      const streamResp = await unixHttpRequest(socketPath, "/stream", { method: "GET", signal: ac.signal });
-      const streamReader = streamResp.body.getReader();
-      const firstChunk = await streamReader.read();
-      expect(decoder.decode(firstChunk.value)).toBe("first-chunk\n");
-      ac.abort(new Error("abort-uds-stream"));
-      await expect(streamReader.read()).rejects.toThrow();
+        const envResp = await unixHttpRequest(endpoint, "/env", { method: "GET", ipcToken });
+        expect(envResp.status).toBe(200);
+        expect(envResp.headers.get("content-type")).toBe("application/json");
+        expect(envResp.headers.get("cache-control")).toBe("no-store");
+        expect(envResp.headers.get("retry-after")).toBe("7");
+        expect(envResp.headers.has("authorization")).toBe(false);
+        expect(envResp.headers.has("set-cookie")).toBe(false);
+        expect(envResp.headers.has("x-internal-only")).toBe(false);
+        const envJson = await envResp.json();
+        const folder = envJson.tmpdir;
+        expect(typeof folder).toBe("string");
+        expect(existsSync(folder)).toBe(true);
+        if (transport === "unix" && process.platform !== "win32") {
+          expect(folder).toBe(dirname(endpoint));
+          expect(statSync(folder).mode & 0o777).toBe(0o700);
+        }
+        expect(envJson).toEqual({
+          leak: null,
+          tokenDeleted: null,
+          allowed: "allowed-value-123",
+          tmpdir: folder,
+        });
 
-      // Clean shutdown kills process and deletes temp directory; second close is idempotent.
-      await proc.close();
-      expect(proc.running).toBe(false);
-      expect(existsSync(folder)).toBe(false);
-      await proc.close();
-      expect(stderrChunks.join("")).toContain("worker-stderr-boot");
+        const bodyStream = chunkedStream([bytesOf("hello "), bytesOf("世界")]).stream;
+        const echoResp = await unixHttpRequest(endpoint, "/echo", {
+          method: "POST",
+          body: bodyStream,
+          headers: { "content-type": "text/plain" },
+          ipcToken,
+        });
+        expect(echoResp.status).toBe(200);
+        expect(await echoResp.text()).toBe("hello 世界");
 
-      // Unexpected crash invokes onExit, flips running=false, and close() removes temp dir.
-      let exited = 0;
-      const crashDone = Promise.withResolvers();
-      const crashProc = createPrivateSocketProcess({
-        prefix: "zpt-crash-",
-        socketName: "crash.sock",
-        buildCommand: ({ socketPath }) => [process.execPath, "-e", workerScript, socketPath],
-        envAllowlist: ["PATH"],
-        onExit() { exited++; crashDone.resolve(); },
-        name: "crash-worker",
-      });
-      activeWorkers.push(crashProc);
-      const crashSocket = await crashProc.start();
-      const crashDir = dirname(crashSocket);
-      await unixHttpRequest(crashSocket, "/crash", { method: "GET" });
-      await crashDone.promise;
-      expect(exited).toBe(1);
-      expect(crashProc.running).toBe(false);
-      await crashProc.close();
-      expect(existsSync(crashDir)).toBe(false);
+        const ac = new AbortController();
+        const streamResp = await unixHttpRequest(endpoint, "/stream", { method: "GET", ipcToken, signal: ac.signal });
+        const streamReader = streamResp.body.getReader();
+        const firstChunk = await streamReader.read();
+        expect(decoder.decode(firstChunk.value)).toBe("first-chunk\n");
+        ac.abort(new Error("abort-ipc-stream"));
+        await expect(streamReader.read()).rejects.toThrow();
+
+        await proc.close();
+        expect(proc.running).toBe(false);
+        expect(existsSync(folder)).toBe(false);
+        await proc.close();
+        expect(stderrChunks.join("")).toContain("worker-stderr-boot");
+
+        let exited = 0;
+        const crashDone = Promise.withResolvers();
+        const crashProc = createPrivateSocketProcess({
+          prefix: `zpt-crash-${transport}-`,
+          socketName: "crash.sock",
+          transport,
+          buildCommand: ({ socketPath }) => [process.execPath, "-e", workerScript, socketPath],
+          envAllowlist: ["PATH"],
+          onExit() { exited++; crashDone.resolve(); },
+          name: `crash-worker-${transport}`,
+        });
+        activeWorkers.push(crashProc);
+        const crashEndpoint = await crashProc.start();
+        const crashEnv = await (await unixHttpRequest(crashEndpoint, "/env", { method: "GET", ipcToken: crashProc.ipcToken })).json();
+        const crashDir = crashEnv.tmpdir;
+        await unixHttpRequest(crashEndpoint, "/crash", { method: "GET", ipcToken: crashProc.ipcToken });
+        await crashDone.promise;
+        expect(exited).toBe(1);
+        expect(crashProc.running).toBe(false);
+        await crashProc.close();
+        expect(existsSync(crashDir)).toBe(false);
+      }
     } finally {
       if (prevSecret === undefined) delete process.env.ZPROXY_SECRET_TEST_LEAK;
       else process.env.ZPROXY_SECRET_TEST_LEAK = prevSecret;
@@ -1260,7 +1299,7 @@ describe("lib/worker-process.mjs", () => {
     ];
 
     for (const [label, prefix, code, startupTimeoutMs] of failureCases) {
-      const beforeDirs = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith(prefix)));
+      const beforeDirs = new Set(readdirSync(shortTempRoot()).filter((n) => n.startsWith(prefix)));
       const proc = createPrivateSocketProcess({
         prefix,
         socketName: "fail.sock",
@@ -1272,7 +1311,7 @@ describe("lib/worker-process.mjs", () => {
       });
       activeWorkers.push(proc);
       await expect(proc.start(), label).rejects.toThrow();
-      const afterDirs = readdirSync(tmpdir()).filter((n) => n.startsWith(prefix) && !beforeDirs.has(n));
+      const afterDirs = readdirSync(shortTempRoot()).filter((n) => n.startsWith(prefix) && !beforeDirs.has(n));
       expect(afterDirs, `${label}: leaked temp directory`).toEqual([]);
     }
   });

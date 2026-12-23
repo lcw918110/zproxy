@@ -386,5 +386,102 @@ class BridgeRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(errors[0]["id"], "0")
         self.assertEqual(errors[0]["error"], "duplicate id")
 
+    def test_parse_tcp_endpoint_enforces_strict_loopback(self):
+        self.assertIsNone(worker.parse_tcp_endpoint("/tmp/forge.sock"))
+        self.assertEqual(worker.parse_tcp_endpoint("tcp://127.0.0.1:0"), ("127.0.0.1", 0))
+        self.assertEqual(worker.parse_tcp_endpoint("tcp://127.0.0.1:54321"), ("127.0.0.1", 54321))
+        for invalid in ("tcp://0.0.0.0:1234", "tcp://localhost:1234", "tcp://127.0.0.1:70000", "tcp://127.0.0.1:abc"):
+            with self.assertRaises(RuntimeError):
+                worker.parse_tcp_endpoint(invalid)
+
+    async def test_peer_loopback_token_auth_blocks_unauthenticated_and_allows_valid(self):
+        import asyncio, json as _json
+        valid_token = "a" * 64
+        executed = []
+
+        class FakeReader:
+            def __init__(self, lines):
+                self._lines = list(lines)
+
+            async def readline(self):
+                if not self._lines:
+                    await asyncio.sleep(0.05)
+                    return b""
+                return self._lines.pop(0)
+
+        class FakeWriter:
+            def __init__(self):
+                self.lines = []
+                self.closed = False
+
+            def write(self, data):
+                self.lines.append(data)
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+            async def wait_closed(self):
+                pass
+
+        async def fake_execute(peer, identifier, request, options):
+            executed.append(identifier)
+            await peer.send({"type": "result", "id": identifier, "response": {"ok": True}, "meta": {}})
+
+        orig_execute = worker.execute
+        worker.execute = fake_execute
+        try:
+            # Missing auth frame -> immediately closed, zero executions
+            w1 = FakeWriter()
+            p1 = worker.Peer(FakeReader([(_json.dumps({"type": "run", "id": "1", "request": {}, "options": {}}) + "\n").encode()]), w1, expected_token=valid_token)
+            await p1.run()
+            self.assertEqual(executed, [])
+            self.assertTrue(w1.closed)
+
+            # Wrong auth token -> immediately closed, zero executions
+            w2 = FakeWriter()
+            p2 = worker.Peer(FakeReader([
+                (_json.dumps({"type": "auth", "token": "b" * 64}) + "\n").encode(),
+                (_json.dumps({"type": "run", "id": "2", "request": {}, "options": {}}) + "\n").encode(),
+            ]), w2, expected_token=valid_token)
+            await p2.run()
+            self.assertEqual(executed, [])
+            self.assertTrue(w2.closed)
+
+            # Valid auth token -> claims single-owner slot, executes normally, and signals owner disconnect on EOF
+            owner_claimed = False
+            disconnected = []
+
+            def claim():
+                nonlocal owner_claimed
+                if owner_claimed:
+                    return False
+                owner_claimed = True
+                return True
+
+            w3 = FakeWriter()
+            p3 = worker.Peer(FakeReader([
+                (_json.dumps({"type": "auth", "token": valid_token}) + "\n").encode(),
+                (_json.dumps({"type": "run", "id": "3", "request": {}, "options": {}}) + "\n").encode(),
+            ]), w3, expected_token=valid_token, claim_owner=claim, on_owner_disconnect=lambda: disconnected.append(True))
+            await p3.run()
+            self.assertEqual(executed, ["3"])
+            self.assertEqual(len(w3.lines), 1)
+            self.assertEqual(disconnected, [True])
+
+            # Second connection replaying the valid token after single owner claimed is rejected
+            w4 = FakeWriter()
+            p4 = worker.Peer(FakeReader([
+                (_json.dumps({"type": "auth", "token": valid_token}) + "\n").encode(),
+                (_json.dumps({"type": "run", "id": "4", "request": {}, "options": {}}) + "\n").encode(),
+            ]), w4, expected_token=valid_token, claim_owner=claim)
+            await p4.run()
+            self.assertEqual(executed, ["3"])
+        finally:
+            worker.execute = orig_execute
+
+
 if __name__ == "__main__":
     unittest.main()

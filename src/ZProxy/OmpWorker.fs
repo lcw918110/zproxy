@@ -3,15 +3,71 @@ namespace ZProxy
 open System
 open System.Collections.Concurrent
 open System.Diagnostics
+open System.Globalization
 open System.IO
 open System.Net
 open System.Net.Http
 open System.Net.Sockets
+open System.Security.Cryptography
 open System.Threading
 open System.Threading.Tasks
 
 /// Own one optional Bun worker and its private duplex HTTP connections.
 module OmpWorker =
+    [<Literal>]
+    let IpcTokenHeader = "X-Zproxy-Ipc-Token"
+
+    [<Literal>]
+    let IpcTokenEnvironment = "ZPROXY_IPC_TOKEN"
+
+    type IpcMode =
+        | UnixDomainSocket
+        | AuthenticatedLoopbackTcp
+
+    let defaultIpcMode () =
+        if OperatingSystem.IsWindows() then AuthenticatedLoopbackTcp
+        else UnixDomainSocket
+
+    /// Keep POSIX Unix socket paths well below macOS's 104-byte sun_path limit.
+    let shortTempRoot () =
+        let standard = Path.GetTempPath()
+        if not (OperatingSystem.IsWindows()) && standard.Length > 48 && Directory.Exists("/tmp") then
+            "/tmp"
+        else
+            standard
+
+    let createPrivateDirectory (path: string) =
+        if OperatingSystem.IsWindows() then
+            Directory.CreateDirectory(path) |> ignore
+        else
+            let mode = UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+            Directory.CreateDirectory(path, mode) |> ignore
+            File.SetUnixFileMode(path, mode)
+
+    let deleteDirectoryBestEffort (path: string) =
+        let mutable attempt = 0
+        let mutable finished = not (Directory.Exists(path))
+        while not finished do
+            try
+                if Directory.Exists(path) then Directory.Delete(path, true)
+                finished <- true
+            with
+            | :? IOException
+            | :? UnauthorizedAccessException when attempt < 5 ->
+                attempt <- attempt + 1
+                Thread.Sleep(25 * attempt)
+            | _ ->
+                finished <- true
+
+    let tryParseLoopbackTcp (value: string) : IPEndPoint option =
+        if String.IsNullOrWhiteSpace(value) || not (value.StartsWith("tcp://127.0.0.1:", StringComparison.Ordinal)) then
+            None
+        else
+            let portText = value.Substring("tcp://127.0.0.1:".Length).Trim()
+            match Int32.TryParse(portText, NumberStyles.None, CultureInfo.InvariantCulture) with
+            | true, port when port >= 1 && port <= 65535 -> Some(IPEndPoint(IPAddress.Loopback, port))
+            | _ -> None
+
     let private logLock = obj()
 
     /// Replace long secret-like runs before a worker line reaches the process log.
@@ -66,12 +122,15 @@ module OmpWorker =
             | _ -> reject "invalid_framing" "The OMP worker response must be chunked or explicitly empty."
         status, hasBody
 
-    type Worker(options: Options.OmpOptions, role: string) =
-        let folder = Path.Combine(Path.GetTempPath(), "zpx-" + Guid.NewGuid().ToString("N").Substring(0, 12))
+    type Worker(options: Options.OmpOptions, role: string, ?ipcMode: IpcMode) =
+        let mode = defaultArg ipcMode (defaultIpcMode ())
+        let folder = Path.Combine(shortTempRoot (), "zpx-" + Guid.NewGuid().ToString("N").Substring(0, 12))
         let socketPath = Path.Combine(folder, "worker.sock")
         let stop = new CancellationTokenSource()
         let child = new Process()
         let writers = ConcurrentDictionary<int, Task>()
+        let mutable tcpEndpoint: IPEndPoint option = None
+        let mutable ipcToken: string option = None
         let mutable nextCall = 0
         let mutable disposed = 0
         let mutable started = false
@@ -92,9 +151,12 @@ module OmpWorker =
         }
 
         member _.Folder = folder
+        member _.IpcMode = mode
         member _.ForgePrepared =
             let exists (parts: string array) = File.Exists(Path.Combine(parts))
-            let developmentRuntime = exists [| options.Directory; "forge"; "venv"; "bin"; "python" |]
+            let developmentRuntime =
+                exists [| options.Directory; "forge"; "venv"; "bin"; "python" |]
+                || exists [| options.Directory; "forge"; "venv"; "Scripts"; "python.exe" |]
             let portableRuntime =
                 exists [| options.Directory; "forge"; "site-packages"; "forge"; "__init__.py" |]
                 && exists [| options.Directory; "forge-bridge"; "bootstrap.py" |]
@@ -102,12 +164,13 @@ module OmpWorker =
         member _.Completion: Task = child.WaitForExitAsync()
 
         member _.StartAsync(ct: CancellationToken, ?egressSocket: string) = task {
-            if not (OperatingSystem.IsLinux()) then invalidOp "The bundled OMP worker requires Linux."
             if role <> "local" && role <> "remote" then invalidArg "role" "Unknown OMP worker role."
+            if role = "remote" && OperatingSystem.IsWindows() then
+                invalidOp "The remote OMP server worker requires Linux or macOS."
             let entry = Path.Combine(Path.GetFullPath(options.Directory), role + ".mjs")
             if not (File.Exists(entry)) || not (File.Exists(options.Bun)) then
                 invalidArg "options" "The OMP bundle or its Bun executable is missing."
-            Directory.CreateDirectory(folder, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute) |> ignore
+            createPrivateDirectory folder
             let info = ProcessStartInfo(Path.GetFullPath(options.Bun))
             info.UseShellExecute <- false
             info.RedirectStandardInput <- true
@@ -115,17 +178,37 @@ module OmpWorker =
             info.RedirectStandardError <- true
             info.WorkingDirectory <- Path.GetFullPath(options.Directory)
             if role = "local" then
+                let allowedKeys =
+                    [ "PATH"; "LD_LIBRARY_PATH"; "DYLD_LIBRARY_PATH"; "DYLD_FALLBACK_LIBRARY_PATH"
+                      "TMPDIR"; "TEMP"; "TMP"; "LANG"; "LC_ALL"; "TZ"
+                      "SystemRoot"; "WINDIR"; "COMSPEC"; "PATHEXT"; "PROCESSOR_ARCHITECTURE"; "NUMBER_OF_PROCESSORS"
+                      "ZPROXY_OMP_TRACE"; "ZPROXY_OMP_TRACE_DIR"; "ZPROXY_PYTHON" ]
                 let environment =
-                    [ "PATH"; "LD_LIBRARY_PATH"; "TMPDIR"; "TEMP"; "LANG"; "LC_ALL"; "TZ"; "ZPROXY_OMP_TRACE"; "ZPROXY_OMP_TRACE_DIR" ]
+                    allowedKeys
                     |> List.choose (fun key -> match info.Environment.TryGetValue(key) with true, value -> Some(key, value) | _ -> None)
                 info.Environment.Clear()
                 for key, value in environment do info.Environment[key] <- value
                 info.Environment["PI_CODING_AGENT_DIR"] <- folder
+                if OperatingSystem.IsWindows() then
+                    info.Environment["TEMP"] <- folder
+                    info.Environment["TMP"] <- folder
             info.Environment.Remove("BUN_OPTIONS") |> ignore
             info.Environment.Remove("NODE_OPTIONS") |> ignore
+            info.Environment.Remove(IpcTokenEnvironment) |> ignore
+            info.Environment["ZPROXY_PARENT_PID"] <- string Environment.ProcessId
+            info.Environment["ZPROXY_PARENT_STDIN"] <- "1"
             info.ArgumentList.Add(entry)
             info.ArgumentList.Add("--socket")
-            info.ArgumentList.Add(socketPath)
+            match mode with
+            | UnixDomainSocket ->
+                info.ArgumentList.Add(socketPath)
+            | AuthenticatedLoopbackTcp ->
+                let tokenBytes = RandomNumberGenerator.GetBytes(32)
+                let token = Convert.ToHexString(tokenBytes).ToLowerInvariant()
+                CryptographicOperations.ZeroMemory(tokenBytes.AsSpan())
+                ipcToken <- Some token
+                info.Environment[IpcTokenEnvironment] <- token
+                info.ArgumentList.Add("tcp://127.0.0.1:0")
             if role = "local" && options.ReasoningOrder then info.ArgumentList.Add("--reasoning-order")
             options.Config |> Option.iter (fun path ->
                 info.ArgumentList.Add("--config")
@@ -137,13 +220,20 @@ module OmpWorker =
             child.StartInfo <- info
             if not (child.Start()) then raise (IOException("The OMP worker did not start."))
             started <- true
-            child.StandardInput.Close()
             errors <- drain child.StandardError "stderr"
             use deadline = CancellationTokenSource.CreateLinkedTokenSource(ct)
             deadline.CancelAfter(TimeSpan.FromSeconds(60.0))
             let! ready = child.StandardOutput.ReadLineAsync(deadline.Token)
-            if ready <> "READY" || child.HasExited then
-                raise (IOException("The OMP worker did not become ready. Check its bundle and server configuration."))
+            match mode with
+            | UnixDomainSocket ->
+                if ready <> "READY" || child.HasExited then
+                    raise (IOException("The OMP worker did not become ready. Check its bundle and server configuration."))
+            | AuthenticatedLoopbackTcp ->
+                if isNull ready || child.HasExited || not (ready.StartsWith("READY ", StringComparison.Ordinal)) then
+                    raise (IOException("The OMP worker did not become ready. Check its bundle and server configuration."))
+                match tryParseLoopbackTcp (ready.Substring(6).Trim()) with
+                | Some endpoint -> tcpEndpoint <- Some endpoint
+                | None -> raise (IOException("The OMP worker reported an invalid loopback endpoint."))
             output <- drain child.StandardOutput "stdout"
         }
 
@@ -158,7 +248,13 @@ module OmpWorker =
                            writeBody: Stream -> CancellationToken -> Task, ct: CancellationToken) = task {
             let lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, ct)
             let token = lifetime.Token
-            let socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+            let socket =
+                match mode with
+                | UnixDomainSocket -> new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+                | AuthenticatedLoopbackTcp ->
+                    let tcp = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+                    tcp.NoDelay <- true
+                    tcp
             let mutable wire: HttpWire.Connection option = None
             let mutable registration = Unchecked.defaultof<CancellationTokenRegistration>
             let mutable closed = 0
@@ -170,18 +266,29 @@ module OmpWorker =
                     socket.Dispose()
                     lifetime.Dispose()
             try
-                do! socket.ConnectAsync(UnixDomainSocketEndPoint(socketPath), token)
+                match mode with
+                | UnixDomainSocket ->
+                    do! socket.ConnectAsync(UnixDomainSocketEndPoint(socketPath), token)
+                | AuthenticatedLoopbackTcp ->
+                    match tcpEndpoint with
+                    | Some endpoint -> do! socket.ConnectAsync(endpoint, token)
+                    | None -> raise (InvalidOperationException("The OMP worker loopback endpoint is not initialized."))
                 let connection = new HttpWire.Connection(new NetworkStream(socket, ownsSocket = true))
                 wire <- Some connection
                 registration <- token.Register(fun () -> (connection :> IDisposable).Dispose())
                 let fields =
                     headers |> List.filter (fun (name, _) ->
                         not (List.exists (fun key -> name.Equals(key, StringComparison.OrdinalIgnoreCase))
-                            [ "Content-Length"; "Transfer-Encoding"; "Host"; "Connection" ]))
+                            [ "Content-Length"; "Transfer-Encoding"; "Host"; "Connection"; IpcTokenHeader ]))
+                let authFields =
+                    match ipcToken with
+                    | Some secret -> [ IpcTokenHeader, secret ]
+                    | None -> []
                 let bodyless = method = "GET" || method = "HEAD"
                 do! connection.WriteHeadAsync(
                     { StartLine = method + " " + path + " HTTP/1.1"
                       Headers = [ "Host", "localhost" ]
+                                @ authFields
                                 @ (if bodyless then [ "Content-Length", "0" ]
                                    else [ "Transfer-Encoding", "chunked" ])
                                 @ [ "Connection", "close" ] @ fields }, token)
@@ -215,15 +322,19 @@ module OmpWorker =
                                 use deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3.0))
                                 let! response, _ = this.SendAsync("/shutdown", [], (fun _ _ -> Task.CompletedTask), deadline.Token)
                                 response.Dispose()
+                                try child.StandardInput.Close() with _ -> ()
                                 do! child.WaitForExitAsync(deadline.Token)
                             with _ ->
+                                try child.StandardInput.Close() with _ -> ()
                                 if not child.HasExited then child.Kill(entireProcessTree = true)
                         stop.Cancel()
                         if started then do! child.WaitForExitAsync()
                         do! Task.WhenAll(writers.Values |> Seq.toArray)
                         do! Task.WhenAll(output, errors)
                     finally
+                        ipcToken <- None
+                        tcpEndpoint <- None
                         stop.Dispose()
                         child.Dispose()
-                        if Directory.Exists(folder) then Directory.Delete(folder, true)
+                        deleteDirectoryBestEffort folder
             })

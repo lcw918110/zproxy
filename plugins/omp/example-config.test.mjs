@@ -242,7 +242,9 @@ function splitShellCommands(script) {
 }
 
 function isBunExecutable(token) {
-  return token === "bun" || token.endsWith("/bun");
+  const normalized = token.replace(/\\/g, "/");
+  return normalized === "bun" || normalized === "bun.exe"
+    || normalized.endsWith("/bun") || normalized.endsWith("/bun.exe");
 }
 
 function extractBunTestPatterns(commandScript, packageScripts = {}, depth = 0) {
@@ -491,7 +493,7 @@ describe("Wave 1 poka-yoke: package.json and CI test-runner coverage", () => {
     {
       surface: ".github/workflows/ci.yml OMP test step",
       getCommand: () => {
-        expect(ompCiSteps.length).toBeGreaterThan(0);
+        expect(ompCiSteps.length).toBe(3);
         return ompCiSteps.map((step) => step.run).join("\n");
       },
     },
@@ -521,4 +523,18 @@ describe("Wave 1 poka-yoke: package.json and CI test-runner coverage", () => {
       expect(matchesVendor).toBe(false);
     });
   }
+
+  test("every OS job OMP test step in .github/workflows/ci.yml individually covers all suites without vendor sweep", () => {
+    expect(ompCiSteps.length).toBe(3);
+    for (const step of ompCiSteps) {
+      for (const partition of suitePartitions) {
+        expect(uncoveredTests(step.run, partition.files, pkg.scripts ?? {})).toEqual([]);
+      }
+      const patterns = extractBunTestPatterns(step.run, pkg.scripts ?? {});
+      expect(patterns.length).toBeGreaterThan(0);
+      expect(
+        patterns.some((pattern) => globMatchesPath(pattern, "vendor/omp/packages/ai/test/example.test.mjs")),
+      ).toBe(false);
+    }
+  });
 });

@@ -189,6 +189,10 @@ describe("Gemini Web browser cookie and recipe contract helpers", () => {
 
 describe("Real static Go zproxy-gemini-web binary contract", () => {
   test("starts over private 0600 unix socket, reports upstream commit, validates /bind-session, rejects native tools, and shuts down cleanly", async () => {
+    if (process.platform !== "linux") {
+      // zproxy-gemini-web is a remote-server-only static Linux ELF worker; skip on non-Linux client hosts.
+      return;
+    }
     if (!hasGeminiWebBinary()) {
       throw new Error("Run python3 scripts/prepare-gemini-web.py before running this test.");
     }
@@ -320,7 +324,7 @@ describe("Browser sign-in, headless fallback, and CLI login into agent.db", () =
     process.stdout.write = chunk => { chunks.push(String(chunk)); return true; };
     try {
       await runGeminiWebLogin(["--auth-db", dbPath, "--cookie-file", cookiePath], { worker: fakeWorker });
-      expect((await stat(dbPath)).mode & 0o777).toBe(0o600);
+      if (process.platform !== "win32") expect((await stat(dbPath)).mode & 0o777).toBe(0o600);
       await runGeminiWebLogin(["--auth-db", dbPath, "--list"], { worker: fakeWorker });
       const listed = chunks.join("");
       expect(listed).toContain("cli-user@example.test");

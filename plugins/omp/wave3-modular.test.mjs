@@ -6,8 +6,9 @@
 // - remote.mjs CLI startup failure redaction regression (real subprocess)
 
 import { describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { CONFIG_KEYS, plain, validateConfig } from "./remote-config.mjs";
 import { validateConfig as remoteValidateConfig } from "./remote.mjs";
 import {
@@ -1071,9 +1072,10 @@ describe("local/ir-pipeline.mjs, legacy-completions.mjs, and decode-trace.mjs", 
 describe("remote.mjs CLI startup failure regression", () => {
   test("startup failure exits 1 with clean redacted message and zero ReferenceError", async () => {
     const fakeSecret = "sk-testsecret1234567890abcdef";
-    const missingConfig = `/tmp/does-not-exist-zproxy-${fakeSecret}.json`;
+    const missingConfig = join(tmpdir(), `does-not-exist-zproxy-${fakeSecret}.json`);
+    const missingSocket = join(tmpdir(), "zproxy-nonexistent-dir", "s.sock");
     const proc = Bun.spawn(
-      ["./bin/bun", "remote.mjs", "--socket", "/tmp/zproxy-nonexistent-dir/s.sock", "--config", missingConfig],
+      [process.execPath, "remote.mjs", "--socket", missingSocket, "--config", missingConfig],
       { cwd: OMP_DIR, stdout: "pipe", stderr: "pipe" },
     );
     const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
@@ -1086,7 +1088,7 @@ describe("remote.mjs CLI startup failure regression", () => {
   });
 
   test("bad CLI arguments exit 1 without ReferenceError", async () => {
-    const proc = Bun.spawn(["./bin/bun", "remote.mjs", "--socket", "relative.sock"], {
+    const proc = Bun.spawn([process.execPath, "remote.mjs", "--socket", "relative.sock"], {
       cwd: OMP_DIR,
       stdout: "pipe",
       stderr: "pipe",

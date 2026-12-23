@@ -246,10 +246,7 @@ module OmpEgress =
                 try
                     ObjectDisposedException.ThrowIf(Volatile.Read(&disposed) <> 0, nameof RelayHost)
                     if app.IsNone then
-                        if OperatingSystem.IsLinux() then
-                            Directory.CreateDirectory(folder, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute) |> ignore
-                        else
-                            Directory.CreateDirectory(folder) |> ignore
+                        OmpWorker.createPrivateDirectory folder
                         if File.Exists(socketPath) then File.Delete(socketPath)
                         let builder =
                             WebApplication.CreateSlimBuilder(
@@ -264,7 +261,7 @@ module OmpEgress =
                         try
                             do! server.StartAsync(ct)
                             started <- true
-                            if OperatingSystem.IsLinux() then
+                            if not (OperatingSystem.IsWindows()) then
                                 File.SetUnixFileMode(socketPath, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
                             app <- Some server
                         with error ->

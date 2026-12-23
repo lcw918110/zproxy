@@ -29,6 +29,8 @@ afterEach(() => {
 });
 
 describe("remote-egress", () => {
+  const posixTest = test.skipIf(process.platform === "win32");
+
   test("shouldBypassEgress bypasses loopback and non-http(s) URLs only", () => {
     expect(shouldBypassEgress("http://127.0.0.1:8080/v1")).toBe(true);
     expect(shouldBypassEgress("http://localhost:3000/health")).toBe(true);
@@ -43,7 +45,7 @@ describe("remote-egress", () => {
     expect(shouldBypassEgress("http://example.com/test")).toBe(false);
   });
 
-  test("routes external requests via Unix socket with zero-buffered SSE streaming", async () => {
+  posixTest("routes external requests via Unix socket with zero-buffered SSE streaming", async () => {
     const sock = nextSocket();
     let seenTarget = "";
     let seenAuth = "";
@@ -100,7 +102,7 @@ describe("remote-egress", () => {
     expect(done.done).toBe(true);
   });
 
-  test("throws TypeError on relay transport error header", async () => {
+  posixTest("throws TypeError on relay transport error header", async () => {
     const sock = nextSocket();
     const server = Bun.serve({
       unix: sock,
@@ -117,7 +119,7 @@ describe("remote-egress", () => {
     await expect(egressFetch("https://cloud.stencil.so/v1/chat/completions")).rejects.toThrow("connection refused");
   });
 
-  test("follows redirects through egress and strips Authorization cross-origin", async () => {
+  posixTest("follows redirects through egress and strips Authorization cross-origin", async () => {
     const sock = nextSocket();
     const seen = [];
     const server = Bun.serve({

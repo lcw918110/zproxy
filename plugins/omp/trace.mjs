@@ -36,9 +36,10 @@ export function createTrace(role, requestId) {
   if (process.env.ZPROXY_OMP_TRACE !== "1") return null;
   requestId ??= randomUUID().replaceAll("-", "");
   const now = new Date();
+  const home = process.env.HOME || process.env.USERPROFILE || tmpdir();
   const root = process.env.ZPROXY_OMP_TRACE_DIR || (role === "local"
     ? join(tmpdir(), "zproxy-omp-trace")
-    : join(process.env.PI_CODING_AGENT_DIR || join(process.env.HOME || tmpdir(), ".omp"), "trace"));
+    : join(process.env.PI_CODING_AGENT_DIR || join(home, ".omp"), "trace"));
   scheduleSweep(root, now.getTime());
   const dir = join(root, now.toISOString().slice(0, 10));
   const safeId = String(requestId).replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -47,7 +48,9 @@ export function createTrace(role, requestId) {
   let queue = (async () => {
     await mkdir(root, { recursive: true, mode: 0o700 });
     await mkdir(dir, { recursive: true, mode: 0o700 });
-    await chmod(dir, 0o700);
+    if (process.platform !== "win32") {
+      await chmod(dir, 0o700);
+    }
     handle = await open(path, "wx", 0o600);
     return handle;
   })();

@@ -34,6 +34,7 @@ export const PRIVATE_HEADERS = Object.freeze({
   USER_NICKNAME: "x-zproxy-user-nickname",
   FORGE_SOCKET: "x-zproxy-forge-socket",
   FORGE_ID: "x-zproxy-forge-id",
+  IPC_TOKEN: "x-zproxy-ipc-token",
 });
 
 /** Private response headers that must never cross the external boundary. */

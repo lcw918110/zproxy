@@ -76,17 +76,13 @@ module OmpForgeTests =
             base.Dispose(disposing)
 
     let private withTempFolder (work: string -> Task) = task {
-        // Keep the path short so Linux Unix socket sun_path stays well under 108 bytes.
-        let folder = Path.Combine(Path.GetTempPath(), "zpf-t-" + Guid.NewGuid().ToString("N").Substring(0, 10))
-        if OperatingSystem.IsLinux() then
-            Directory.CreateDirectory(folder, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute) |> ignore
-        else
-            Directory.CreateDirectory(folder) |> ignore
+        // Keep the path short so macOS (104B) and Linux (108B) sun_path stay well within bounds.
+        let folder = Path.Combine(OmpWorker.shortTempRoot (), "zpf-t-" + Guid.NewGuid().ToString("N").Substring(0, 10))
+        OmpWorker.createPrivateDirectory folder
         try
             do! work folder
         finally
-            if Directory.Exists(folder) then
-                try Directory.Delete(folder, true) with _ -> ()
+            OmpWorker.deleteDirectoryBestEffort folder
     }
 
     let private createUnixClient (socketPath: string) =
@@ -105,7 +101,14 @@ module OmpForgeTests =
                 })))
         new HttpClient(handler, true, BaseAddress = Uri("http://localhost"), Timeout = TimeSpan.FromSeconds(10.0))
 
-    let private sendUnix (client: HttpClient) (method: HttpMethod) (path: string) (body: string option) (ct: CancellationToken) = task {
+    let private createLoopbackClient (endpointSpec: string) =
+        match OmpWorker.tryParseLoopbackTcp endpointSpec with
+        | None -> failwith $"Expected tcp://127.0.0.1:<port>, got '{endpointSpec}'"
+        | Some endpoint ->
+            let handler = new SocketsHttpHandler(UseProxy = false, AllowAutoRedirect = false)
+            new HttpClient(handler, true, BaseAddress = Uri($"http://127.0.0.1:{endpoint.Port}"), Timeout = TimeSpan.FromSeconds(10.0))
+
+    let private sendIpc (client: HttpClient) (method: HttpMethod) (path: string) (body: string option) (ct: CancellationToken) = task {
         use request = new HttpRequestMessage(method, path)
         request.Version <- HttpVersion.Version11
         request.VersionPolicy <- HttpVersionPolicy.RequestVersionExact
@@ -147,7 +150,6 @@ module OmpForgeTests =
         for _, operation in unsupported do
             Assert.Throws<NotSupportedException>(Action(operation)) |> ignore
 
-        // Exercise all three read overloads sequentially with non-zero offsets and explicit tokens.
         let collected = Array.zeroCreate<byte> (payload.Length + 4)
         let first = stream.Read(collected, 2, 6)
         Assert.Equal(6, first)
@@ -169,14 +171,12 @@ module OmpForgeTests =
         Assert.Equal(0, eof)
         Assert.Equal<byte>(payload, collected.AsSpan(2, payload.Length).ToArray())
 
-        // Forwarding a canceled token must surface cancellation without closing early.
         use canceled = new CancellationTokenSource()
         canceled.Cancel()
         let! _ = Assert.ThrowsAnyAsync<OperationCanceledException>(fun () ->
             stream.ReadAsync(Memory<byte>(Array.zeroCreate<byte> 4), canceled.Token).AsTask() :> Task)
         Assert.Equal(0, Volatile.Read(&closes))
 
-        // Hammer Dispose concurrently across 16 workers, then repeat sequentially and asynchronously.
         use gate = new ManualResetEventSlim(false)
         let workers =
             Array.init 16 (fun _ ->
@@ -200,9 +200,9 @@ module OmpForgeTests =
 
     [<Fact>]
     let ``CallbackHost returns a diagnosable failure without replaying or exposing the exception`` () = task {
-        if OperatingSystem.IsLinux() then
+        if not (OperatingSystem.IsWindows()) then
             do! withTempFolder (fun folder -> task {
-                let host = new OmpForge.CallbackHost(folder)
+                let host = new OmpForge.CallbackHost(folder, OmpWorker.UnixDomainSocket)
                 let mutable calls = 0
                 let fail (_: Microsoft.AspNetCore.Http.HttpContext) (_: CancellationToken) =
                     calls <- calls + 1
@@ -212,7 +212,7 @@ module OmpForgeTests =
                     let! struct (socketPath, correlationId, registration) = host.RegisterAsync(fail, deadline.Token)
                     use _ = registration
                     use client = createUnixClient socketPath
-                    use! response = sendUnix client HttpMethod.Post ("/" + correlationId) (Some "{}") deadline.Token
+                    use! response = sendIpc client HttpMethod.Post ("/" + correlationId) (Some "{}") deadline.Token
                     Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode)
                     Assert.Equal("application/json", response.Content.Headers.ContentType.MediaType)
                     let! body = response.Content.ReadAsStringAsync(deadline.Token)
@@ -226,10 +226,9 @@ module OmpForgeTests =
 
     [<Fact>]
     let ``CallbackHost starts lazily, shares one 0600 socket under concurrent registrations, and disposes cleanly when unused`` () = task {
-        if OperatingSystem.IsLinux() then
-            // Sub-case 1: Dispose without ever registering must stay lazy, idempotent, and reject future registrations.
+        if not (OperatingSystem.IsWindows()) then
             do! withTempFolder (fun folder -> task {
-                let host = new OmpForge.CallbackHost(folder)
+                let host = new OmpForge.CallbackHost(folder, OmpWorker.UnixDomainSocket)
                 Assert.Empty(Directory.GetFileSystemEntries(folder))
 
                 do! disposeHost host
@@ -241,10 +240,9 @@ module OmpForgeTests =
                 ()
             })
 
-            // Sub-case 2: Pre-canceled cold registration must fail without leaking a socket or poisoning subsequent startup.
             do! withTempFolder (fun folder -> task {
                 use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15.0))
-                let host = new OmpForge.CallbackHost(folder)
+                let host = new OmpForge.CallbackHost(folder, OmpWorker.UnixDomainSocket)
                 try
                     use canceled = new CancellationTokenSource()
                     canceled.Cancel()
@@ -257,7 +255,7 @@ module OmpForgeTests =
                         Assert.True(File.Exists(socketPath))
                         Assert.Matches("^[0-9a-fA-F]{32,}$", correlationId)
                         use client = createUnixClient socketPath
-                        use! response = sendUnix client HttpMethod.Post ("/" + correlationId) (Some "{}") timeout.Token
+                        use! response = sendIpc client HttpMethod.Post ("/" + correlationId) (Some "{}") timeout.Token
                         Assert.Equal(HttpStatusCode.NoContent, response.StatusCode)
                     finally
                         registration.Dispose()
@@ -265,10 +263,9 @@ module OmpForgeTests =
                     (disposeHost host).GetAwaiter().GetResult()
             })
 
-            // Sub-case 3: Cold-start burst of 8 concurrent RegisterAsync calls must converge onto one 0600 socket.
             do! withTempFolder (fun folder -> task {
                 use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15.0))
-                let host = new OmpForge.CallbackHost(folder)
+                let host = new OmpForge.CallbackHost(folder, OmpWorker.UnixDomainSocket)
                 try
                     Assert.Empty(Directory.GetFileSystemEntries(folder))
 
@@ -311,10 +308,10 @@ module OmpForgeTests =
 
     [<Fact>]
     let ``CallbackHost isolates concurrent routes and rejects invalid methods, unknown paths, and replayed ids`` () = task {
-        if OperatingSystem.IsLinux() then
+        if not (OperatingSystem.IsWindows()) then
             do! withTempFolder (fun folder -> task {
                 use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15.0))
-                let host = new OmpForge.CallbackHost(folder)
+                let host = new OmpForge.CallbackHost(folder, OmpWorker.UnixDomainSocket)
                 try
                     let enteredA = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
                     let enteredB = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -331,7 +328,6 @@ module OmpForgeTests =
                             seenBodies[$"{name}-{callNumber}"] <- body
                             selfEntered.TrySetResult(()) |> ignore
                             if callNumber = 1 then
-                                // Proves A and B execute concurrently rather than behind a global request lock.
                                 do! peerEntered.Task.WaitAsync(TimeSpan.FromSeconds(5.0), ct)
                             context.Response.StatusCode <- status
                             context.Response.ContentType <- "text/plain; charset=utf-8"
@@ -351,9 +347,8 @@ module OmpForgeTests =
                     let payloadA = "alpha-" + String('a', 4096)
                     let payloadB = "beta-" + String('b', 4096)
 
-                    // 1. Concurrent overlapped dispatch to A and B.
-                    let taskA = sendUnix client HttpMethod.Post ("/" + idA) (Some payloadA) timeout.Token
-                    let taskB = sendUnix client HttpMethod.Post ("/" + idB) (Some payloadB) timeout.Token
+                    let taskA = sendIpc client HttpMethod.Post ("/" + idA) (Some payloadA) timeout.Token
+                    let taskB = sendIpc client HttpMethod.Post ("/" + idB) (Some payloadB) timeout.Token
                     use! respA = taskA
                     use! respB = taskB
 
@@ -370,11 +365,9 @@ module OmpForgeTests =
                     Assert.Equal(1, Volatile.Read(&callsA))
                     Assert.Equal(1, Volatile.Read(&callsB))
 
-                    // 2. Revoke A (twice, verifying idempotency) while keeping B live.
                     regA.Dispose()
                     regA.Dispose()
 
-                    // 3. Compact combinatorial rejection table: method x path x lifecycle state -> 404 without invoking handlers.
                     let flippedIdB = flipAsciiCase idB
                     let rejections : (HttpMethod * string * string option) list =
                         [ HttpMethod.Get, "/" + idB, None
@@ -388,21 +381,20 @@ module OmpForgeTests =
                         @ (if flippedIdB <> idB then [ HttpMethod.Post, "/" + flippedIdB, Some "{}" ] else [])
 
                     for method, path, body in rejections do
-                        use! rejected = sendUnix client method path body timeout.Token
+                        use! rejected = sendIpc client method path body timeout.Token
                         Assert.Equal(HttpStatusCode.NotFound, rejected.StatusCode)
 
                     Assert.Equal(1, Volatile.Read(&callsA))
                     Assert.Equal(1, Volatile.Read(&callsB))
 
-                    // 4. Route B remains unaffected after revoking A and rejecting probes.
-                    use! respB2 = sendUnix client HttpMethod.Post ("/" + idB) (Some "still-alive") timeout.Token
+                    use! respB2 = sendIpc client HttpMethod.Post ("/" + idB) (Some "still-alive") timeout.Token
                     Assert.Equal(HttpStatusCode.Accepted, respB2.StatusCode)
                     let! replyB2 = respB2.Content.ReadAsStringAsync(timeout.Token)
                     Assert.Equal("B:still-alive", replyB2)
                     Assert.Equal(2, Volatile.Read(&callsB))
 
                     regB.Dispose()
-                    use! respBAfter = sendUnix client HttpMethod.Post ("/" + idB) (Some "gone") timeout.Token
+                    use! respBAfter = sendIpc client HttpMethod.Post ("/" + idB) (Some "gone") timeout.Token
                     Assert.Equal(HttpStatusCode.NotFound, respBAfter.StatusCode)
                     Assert.Equal(2, Volatile.Read(&callsB))
                 finally
@@ -412,10 +404,10 @@ module OmpForgeTests =
 
     [<Fact>]
     let ``CallbackHost disposal cancels in-flight callbacks and removes its socket`` () = task {
-        if OperatingSystem.IsLinux() then
+        if not (OperatingSystem.IsWindows()) then
             do! withTempFolder (fun folder -> task {
                 use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15.0))
-                let host = new OmpForge.CallbackHost(folder)
+                let host = new OmpForge.CallbackHost(folder, OmpWorker.UnixDomainSocket)
                 let entered = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
                 let observedCancel = TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
 
@@ -431,7 +423,7 @@ module OmpForgeTests =
 
                 let! struct (socketPath, correlationId, registration) = host.RegisterAsync(handler, timeout.Token)
                 use client = createUnixClient socketPath
-                let pending = sendUnix client HttpMethod.Post ("/" + correlationId) (Some "{}") timeout.Token
+                let pending = sendIpc client HttpMethod.Post ("/" + correlationId) (Some "{}") timeout.Token
 
                 do! entered.Task.WaitAsync(TimeSpan.FromSeconds(5.0), timeout.Token)
                 do! (disposeHost host).WaitAsync(TimeSpan.FromSeconds(8.0), timeout.Token)
@@ -440,7 +432,6 @@ module OmpForgeTests =
                 Assert.True(wasCanceled)
                 Assert.False(File.Exists(socketPath))
 
-                // Pending HTTP client call must settle rather than hang forever.
                 try
                     use! response = pending.WaitAsync(TimeSpan.FromSeconds(3.0), timeout.Token)
                     Assert.NotEqual(HttpStatusCode.OK, response.StatusCode)
@@ -451,6 +442,69 @@ module OmpForgeTests =
 
                 registration.Dispose()
             })
+    }
+
+    [<Fact>]
+    let ``CallbackHost LoopbackTcp mode shares one ephemeral port, isolates routes, masks failures, and disposes cleanly`` () = task {
+        do! withTempFolder (fun folder -> task {
+            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15.0))
+            let host = new OmpForge.CallbackHost(folder, OmpWorker.AuthenticatedLoopbackTcp)
+            try
+                Assert.Empty(Directory.GetFileSystemEntries(folder))
+                let! results = Task.WhenAll(Array.init 8 (fun _ -> host.RegisterAsync(noopHandler, timeout.Token)))
+                let endpoints = results |> Array.map (fun struct (ep, _, _) -> ep) |> Array.distinct
+                let endpoint = Assert.Single(endpoints)
+                Assert.StartsWith("tcp://127.0.0.1:", endpoint, StringComparison.Ordinal)
+                Assert.True((OmpWorker.tryParseLoopbackTcp endpoint).IsSome)
+                Assert.Empty(Directory.GetFileSystemEntries(folder))
+
+                use client = createLoopbackClient endpoint
+                for struct (_, correlationId, registration) in results do
+                    use! ok = sendIpc client HttpMethod.Post ("/" + correlationId) (Some "{}") timeout.Token
+                    Assert.Equal(HttpStatusCode.NoContent, ok.StatusCode)
+                    registration.Dispose()
+                    use! revoked = sendIpc client HttpMethod.Post ("/" + correlationId) (Some "{}") timeout.Token
+                    Assert.Equal(HttpStatusCode.NotFound, revoked.StatusCode)
+
+                let! struct (_, failId, failReg) =
+                    host.RegisterAsync((fun _ _ -> Task.FromException(InvalidDataException("secret-upstream-detail"))), timeout.Token)
+                use _ = failReg
+                use! masked = sendIpc client HttpMethod.Post ("/" + failId) (Some "{}") timeout.Token
+                Assert.Equal(HttpStatusCode.BadGateway, masked.StatusCode)
+                let! maskedBody = masked.Content.ReadAsStringAsync(timeout.Token)
+                Assert.Contains("It was not replayed.", maskedBody)
+                Assert.DoesNotContain("secret-upstream-detail", maskedBody)
+            finally
+                (disposeHost host).GetAwaiter().GetResult()
+        })
+    }
+
+    [<Fact>]
+    let ``RequestCapture streams and reads delete-on-close files across platforms`` () = task {
+        do! withTempFolder (fun folder -> task {
+            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10.0))
+            let payload = Encoding.UTF8.GetBytes("{\"model\":\"muse-code/test\",\"tools\":[{}]}")
+            use source = new MemoryStream(payload)
+            let capture = new OmpForge.RequestCapture(source, folder, 1024L * 1024L)
+            try
+                let buffer = Array.zeroCreate<byte> 16
+                use sink = new MemoryStream()
+                let mutable reading = true
+                while reading do
+                    let! count = capture.ReadAsync(buffer.AsMemory(), timeout.Token)
+                    if count = 0 then reading <- false
+                    else sink.Write(buffer, 0, count)
+                let! recordedLen = capture.WaitAsync(timeout.Token)
+                Assert.Equal(int64 payload.Length, recordedLen)
+                Assert.Equal<byte>(payload, sink.ToArray())
+                use reopened = capture.OpenRead()
+                use verify = new MemoryStream()
+                do! reopened.CopyToAsync(verify, timeout.Token)
+                Assert.Equal<byte>(payload, verify.ToArray())
+            finally
+                capture.Dispose()
+            Assert.Empty(Directory.GetFileSystemEntries(folder))
+        })
     }
 
     [<Theory>]

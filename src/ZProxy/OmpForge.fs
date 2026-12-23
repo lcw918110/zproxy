@@ -3,6 +3,7 @@ namespace ZProxy
 open System
 open System.Collections.Concurrent
 open System.IO
+open System.Net
 open System.Net.Http
 open System.Runtime.ExceptionServices
 open System.Security.Cryptography
@@ -12,8 +13,11 @@ open System.Threading
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Hosting
+open Microsoft.AspNetCore.Hosting.Server
+open Microsoft.AspNetCore.Hosting.Server.Features
 open Microsoft.AspNetCore.Http
 open Microsoft.AspNetCore.Server.Kestrel.Core
+open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 
 /// Manage bounded local request capture and the shared per-worker Forge callback host.
@@ -23,12 +27,15 @@ module OmpForge =
         inherit Stream()
         let path = Path.Combine(folder, "request-" + Guid.NewGuid().ToString("N"))
         let options =
-            FileStreamOptions(
-                Mode = FileMode.CreateNew,
-                Access = FileAccess.Write,
-                Share = (FileShare.Read ||| FileShare.Delete),
-                Options = (FileOptions.Asynchronous ||| FileOptions.DeleteOnClose),
-                UnixCreateMode = Nullable(UnixFileMode.UserRead ||| UnixFileMode.UserWrite))
+            let value =
+                FileStreamOptions(
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = (FileShare.Read ||| FileShare.Delete),
+                    Options = (FileOptions.Asynchronous ||| FileOptions.DeleteOnClose))
+            if not (OperatingSystem.IsWindows()) then
+                value.UnixCreateMode <- Nullable(UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+            value
         let file = new FileStream(path, options)
         let ready = TaskCompletionSource<int64>(TaskCreationOptions.RunContinuationsAsynchronously)
         let mutable length = 0L
@@ -94,13 +101,15 @@ module OmpForge =
                 && not (match choice with true, value when value.ValueKind = JsonValueKind.String -> value.GetString() = "none" | _ -> false)
             | _ -> false
 
-    /// Host one lazily started private Unix socket for concurrent Forge callbacks.
-    type CallbackHost(folder: string) =
+    /// Host one lazily started private endpoint (0600 Unix socket on POSIX, capability-gated loopback TCP on Windows) for concurrent Forge callbacks.
+    type CallbackHost(folder: string, ?ipcMode: OmpWorker.IpcMode) =
+        let mode = defaultArg ipcMode (OmpWorker.defaultIpcMode ())
         let socketPath = Path.Combine(folder, "forge-callback.sock")
         let handlers = ConcurrentDictionary<string, HttpContext -> CancellationToken -> Task>(StringComparer.Ordinal)
         let startGate = new SemaphoreSlim(1, 1)
         let shutdown = new CancellationTokenSource()
         let mutable app: WebApplication option = None
+        let mutable activeEndpoint = ""
         let mutable disposed = 0
 
         let dispatch (context: HttpContext) : Task =
@@ -149,22 +158,45 @@ module OmpForge =
                 try
                     ObjectDisposedException.ThrowIf(Volatile.Read(&disposed) <> 0, nameof CallbackHost)
                     if app.IsNone then
-                        Directory.CreateDirectory(folder) |> ignore
-                        if File.Exists(socketPath) then File.Delete(socketPath)
+                        match mode with
+                        | OmpWorker.UnixDomainSocket ->
+                            OmpWorker.createPrivateDirectory folder
+                            if File.Exists(socketPath) then File.Delete(socketPath)
+                        | OmpWorker.AuthenticatedLoopbackTcp -> ()
                         let builder =
                             WebApplication.CreateSlimBuilder(
                                 WebApplicationOptions(ContentRootPath = AppContext.BaseDirectory, Args = [||]))
                         builder.Logging.ClearProviders() |> ignore
                         builder.WebHost.ConfigureKestrel(fun server ->
-                            server.ListenUnixSocket(socketPath, fun endpoint -> endpoint.Protocols <- HttpProtocols.Http1)) |> ignore
+                            match mode with
+                            | OmpWorker.UnixDomainSocket ->
+                                server.ListenUnixSocket(socketPath, fun endpoint -> endpoint.Protocols <- HttpProtocols.Http1)
+                            | OmpWorker.AuthenticatedLoopbackTcp ->
+                                server.Listen(IPAddress.Loopback, 0, fun endpoint -> endpoint.Protocols <- HttpProtocols.Http1)) |> ignore
                         let server = builder.Build()
                         server.Run(RequestDelegate(dispatch))
                         let mutable started = false
                         try
                             do! server.StartAsync(ct)
                             started <- true
-                            if OperatingSystem.IsLinux() then
-                                File.SetUnixFileMode(socketPath, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                            match mode with
+                            | OmpWorker.UnixDomainSocket ->
+                                if not (OperatingSystem.IsWindows()) then
+                                    File.SetUnixFileMode(socketPath, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                                activeEndpoint <- socketPath
+                            | OmpWorker.AuthenticatedLoopbackTcp ->
+                                let addresses = server.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()
+                                let bound =
+                                    if isNull addresses then None
+                                    else
+                                        addresses.Addresses
+                                        |> Seq.tryPick (fun raw ->
+                                            match Uri.TryCreate(raw, UriKind.Absolute) with
+                                            | true, uri when uri.Port >= 1 && uri.Port <= 65535 -> Some $"tcp://127.0.0.1:{uri.Port}"
+                                            | _ -> None)
+                                match bound with
+                                | Some endpoint -> activeEndpoint <- endpoint
+                                | None -> raise (IOException("The Forge callback host did not report a bound loopback port."))
                             app <- Some server
                         with error ->
                             let captured = ExceptionDispatchInfo.Capture(error)
@@ -174,13 +206,22 @@ module OmpForge =
                                     do! server.StopAsync(stopTimeout.Token)
                                 with _ -> ()
                             try do! server.DisposeAsync() with _ -> ()
-                            try if File.Exists(socketPath) then File.Delete(socketPath) with _ -> ()
+                            match mode with
+                            | OmpWorker.UnixDomainSocket ->
+                                try if File.Exists(socketPath) then File.Delete(socketPath) with _ -> ()
+                            | OmpWorker.AuthenticatedLoopbackTcp -> ()
+                            activeEndpoint <- ""
                             captured.Throw()
                 finally
                     startGate.Release() |> ignore
         }
 
-        member _.SocketPath = socketPath
+        member _.SocketPath =
+            if activeEndpoint <> "" then activeEndpoint
+            else
+                match mode with
+                | OmpWorker.UnixDomainSocket -> socketPath
+                | OmpWorker.AuthenticatedLoopbackTcp -> "tcp://127.0.0.1:0"
 
         member _.RegisterAsync(handler: HttpContext -> CancellationToken -> Task, ct: CancellationToken) : Task<struct (string * string * IDisposable)> = task {
             ObjectDisposedException.ThrowIf(Volatile.Read(&disposed) <> 0, nameof CallbackHost)
@@ -197,7 +238,7 @@ module OmpForge =
                     member _.Dispose() =
                         if Interlocked.Exchange(&removed, 1) = 0 then
                             handlers.TryRemove(correlation) |> ignore }
-            return struct (socketPath, correlation, registration)
+            return struct (activeEndpoint, correlation, registration)
         }
 
         interface IAsyncDisposable with
@@ -216,7 +257,11 @@ module OmpForge =
                             with _ -> ()
                             try do! server.DisposeAsync() with _ -> ()
                         | None -> ()
-                        try if File.Exists(socketPath) then File.Delete(socketPath) with _ -> ()
+                        activeEndpoint <- ""
+                        match mode with
+                        | OmpWorker.UnixDomainSocket ->
+                            try if File.Exists(socketPath) then File.Delete(socketPath) with _ -> ()
+                        | OmpWorker.AuthenticatedLoopbackTcp -> ()
                     finally
                         startGate.Release() |> ignore
                         startGate.Dispose()
@@ -275,14 +320,14 @@ module OmpForge =
                                 for name, value in HttpUtils.responseHeaders response do context.Response.Headers.Append(name, value)
                                 do! response.Content.CopyToAsync(context.Response.Body, linked.Token)
                             }
-                            let! struct (socketPath, correlation, registration) = host.RegisterAsync(callback, ct)
+                            let! struct (endpoint, correlation, registration) = host.RegisterAsync(callback, ct)
                             use _ = registration
                             let write (stream: Stream) (token: CancellationToken) = source.CopyToAsync(stream, token)
                             let! response, _ =
                                 worker.SendAsync(
                                     "/forge",
                                     [ "Content-Type", "application/json"
-                                      "X-Zproxy-Forge-Socket", socketPath
+                                      "X-Zproxy-Forge-Socket", endpoint
                                       "X-Zproxy-Forge-Id", correlation ],
                                     write,
                                     ct)

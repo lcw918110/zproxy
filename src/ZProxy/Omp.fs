@@ -19,6 +19,17 @@ module Omp =
 
     let forgeEligible (root: JsonElement) = OmpForge.isEligible root
 
+    let defaultBunExecutable (directory: string) =
+        let binDir = Path.Combine(directory, "bin")
+        if OperatingSystem.IsWindows() then
+            let exe = Path.Combine(binDir, "bun.exe")
+            if File.Exists(exe) then exe
+            else
+                let plain = Path.Combine(binDir, "bun")
+                if File.Exists(plain) then plain else exe
+        else
+            Path.Combine(binDir, "bun")
+
     let private requestPlugin (worker: OmpWorker.Worker) =
         { new IProxyPlugin with
             member _.Wrap(next) = fun request ct -> task {
@@ -118,7 +129,7 @@ module Omp =
             else environment "ZPROXY_OMP_DIR" (Path.Combine(AppContext.BaseDirectory, "omp"))
         let bun =
             if options.Bun <> "" then options.Bun
-            else environment "ZPROXY_BUN" (Path.Combine(directory, "bin", "bun"))
+            else environment "ZPROXY_BUN" (defaultBunExecutable directory)
         let worker = new OmpWorker.Worker({ options with Directory = directory; Bun = bun }, role)
         let egress = if role = "remote" then Some(new OmpEgress.RelayHost(worker.Folder)) else None
         let mutable failure: ExceptionDispatchInfo option = None
@@ -153,7 +164,7 @@ module Omp =
         | Some plugin ->
             let runLocal (worker: OmpWorker.Worker) (token: CancellationToken) : Task = task {
                 if worker.ForgePrepared then
-                    let host = new OmpForge.CallbackHost(worker.Folder)
+                    let host = new OmpForge.CallbackHost(worker.Folder, worker.IpcMode)
                     let mutable failure: ExceptionDispatchInfo option = None
                     try
                         let plugins = [ OmpForge.createPlugin worker host MaxRequestBytes; requestPlugin worker ]
