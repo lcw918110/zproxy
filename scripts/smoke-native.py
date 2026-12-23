@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import queue
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -150,6 +151,35 @@ def run(binary, timeout):
     server_environment = dict(environment, **{admin_name: master_password, gateway_name: gateway_token})
     processes = []
 
+    def kill_windows_tree(pid):
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+    def force_terminate_windows(process):
+        kill_windows_tree(process.pid)
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except PermissionError:
+                pass
+
+    def remove_temporary(path):
+        for attempt in range(20):
+            if not os.path.exists(path):
+                return
+            try:
+                shutil.rmtree(path)
+                return
+            except OSError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.25)
+
     def stop(process, strict):
         if os.name == "nt":
             used_ctrl_break = False
@@ -159,13 +189,13 @@ def run(binary, timeout):
                         process.send_signal(signal.CTRL_BREAK_EVENT)
                         used_ctrl_break = True
                     except OSError:
-                        process.terminate()
+                        force_terminate_windows(process)
                 else:
-                    process.terminate()
+                    force_terminate_windows(process)
             try:
                 code = process.wait(timeout=3 if used_ctrl_break else (remaining(10) if strict else 3))
             except subprocess.TimeoutExpired:
-                process.terminate()
+                force_terminate_windows(process)
                 code = process.wait(timeout=5)
                 used_ctrl_break = False
             if strict and used_ctrl_break:
@@ -229,7 +259,8 @@ def run(binary, timeout):
     previous_alarm = signal.signal(signal.SIGALRM, expired) if has_sigalrm else None
     if has_sigalrm:
         signal.setitimer(signal.ITIMER_REAL, timeout)
-    with tempfile.TemporaryDirectory(prefix="zproxy-native-") as temporary:
+    temporary = tempfile.mkdtemp(prefix="zproxy-native-")
+    try:
         logs = []
         phase = "starting native processes"
         try:
@@ -418,6 +449,8 @@ def run(binary, timeout):
             origin.shutdown()
             origin.server_close()
             origin_thread.join(timeout=2)
+    finally:
+        remove_temporary(temporary)
 
 
 def main():

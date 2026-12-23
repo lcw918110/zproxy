@@ -117,7 +117,7 @@ jobs:
           retention-days: 14
 
   client-macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
@@ -180,7 +180,7 @@ jobs:
           retention-days: 14
 
   client-windows:
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 40
     steps:
       - name: Preserve LF line endings on Windows checkout

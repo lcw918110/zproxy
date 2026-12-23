@@ -805,10 +805,11 @@ describe("agy-fix memory & process governor", () => {
 		fs.utimesSync(path.join(brainDir, orphanId), oldSec, oldSec);
 
 		// Binaries: 1.5.25 (old superseded) vs 1.5.30 (active in install.json)
+		const agyExe = process.platform === "win32" ? "agy.exe" : "agy";
 		fs.writeFileSync(path.join(binRoot, "install.json"), JSON.stringify({ version: "1.5.30", checkedAt: nowMs }));
-		fs.writeFileSync(path.join(binRoot, "1.5.25", "agy"), "oldbin");
+		fs.writeFileSync(path.join(binRoot, "1.5.25", agyExe), "oldbin");
 		fs.utimesSync(path.join(binRoot, "1.5.25"), oldSec, oldSec);
-		fs.writeFileSync(path.join(binRoot, "1.5.30", "agy"), "curbin");
+		fs.writeFileSync(path.join(binRoot, "1.5.30", agyExe), "curbin");
 
 		const res = await pruneStaleAgyDisk({
 			geminiRoot,
@@ -826,7 +827,7 @@ describe("agy-fix memory & process governor", () => {
 		expect(fs.existsSync(path.join(brainDir, orphanId))).toBe(false);
 		expect(fs.existsSync(tokenFile)).toBe(true);
 		expect(fs.existsSync(path.join(binRoot, "1.5.25"))).toBe(false);
-		expect(fs.existsSync(path.join(binRoot, "1.5.30", "agy"))).toBe(true);
+		expect(fs.existsSync(path.join(binRoot, "1.5.30", agyExe))).toBe(true);
 	});
 
 	test("pruneStaleAgyDisk enforces maxDiskBytes and minFreeBytes via LRU while sparing active conversations and syncing tipRegistry", async () => {

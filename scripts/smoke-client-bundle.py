@@ -130,7 +130,7 @@ def audit_bundle_structure(bundle_root: Path, sidecar_manifest: dict) -> tuple[P
         base = Path(dirpath)
         for name in dirnames + filenames:
             entry = base / name
-            if entry.is_symlink():
+            if entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction()):
                 symlinks.append(entry)
                 resolved_target = entry.resolve(strict=True)
                 require(
@@ -170,7 +170,9 @@ def build_hermetic_environment(working: Path) -> dict[str, str]:
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith(stripped_prefixes) and key not in stripped_exact
+        if not key.upper().startswith(stripped_prefixes)
+        and key.upper() not in stripped_exact
+        and key.upper() != "PATH"
     }
     commands = working / "hermetic-bin"
     commands.mkdir(parents=True, exist_ok=True)
@@ -193,7 +195,40 @@ def build_hermetic_environment(working: Path) -> dict[str, str]:
                 (commands / tool).symlink_to(Path(located).resolve())
         env["PATH"] = str(commands)
     env["PI_CODING_AGENT_DIR"] = str(working / "empty-omp-agent")
+    env["PI_NATIVES_DIR"] = str(working / "empty-omp-natives")
     return env
+
+
+def kill_windows_process_tree(pid: int) -> None:
+    subprocess.run(
+        ["taskkill", "/F", "/T", "/PID", str(pid)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def force_terminate_windows(process: subprocess.Popen) -> None:
+    kill_windows_process_tree(process.pid)
+    if process.poll() is None:
+        try:
+            process.terminate()
+        except PermissionError:
+            pass
+
+
+def remove_tree_robust(path: Path) -> None:
+    for attempt in range(20):
+        if not path.exists():
+            return
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if attempt == 19:
+                raise
+            time.sleep(0.25)
 
 
 def stop_process(process: subprocess.Popen, strict: bool = True) -> None:
@@ -205,13 +240,13 @@ def stop_process(process: subprocess.Popen, strict: bool = True) -> None:
                     process.send_signal(signal.CTRL_BREAK_EVENT)
                     used_ctrl_break = True
                 except OSError:
-                    process.terminate()
+                    force_terminate_windows(process)
             else:
-                process.terminate()
+                force_terminate_windows(process)
         try:
             code = process.wait(timeout=4 if used_ctrl_break else 8)
         except subprocess.TimeoutExpired:
-            process.terminate()
+            force_terminate_windows(process)
             code = process.wait(timeout=5)
             used_ctrl_break = False
         if strict and used_ctrl_break:
@@ -540,8 +575,8 @@ def main() -> None:
     sidecar_manifest = verify_sidecars(archive)
     host_target = detect_host_target()
 
-    with tempfile.TemporaryDirectory(prefix="zproxy-client-smoke-") as temporary:
-        working = Path(temporary)
+    working = Path(tempfile.mkdtemp(prefix="zproxy-client-smoke-"))
+    try:
         bundle_root = extract_bundle(archive, working / "extracted")
         core_binary, bun_binary, omp_dir, manifest = audit_bundle_structure(bundle_root, sidecar_manifest)
         require(
@@ -557,6 +592,8 @@ def main() -> None:
 
         run([sys.executable, ROOT / "scripts/smoke-native.py", "--binary", core_binary], env=env, timeout=90)
         verify_omp_and_forge_flow(core_binary, bun_binary, omp_dir, env, working)
+    finally:
+        remove_tree_robust(working)
 
     print(
         f"Client bundle smoke passed ({archive.name}): hermetic libzstd, auto-discovered OMP + Bun, "

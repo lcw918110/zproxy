@@ -14,6 +14,7 @@ const MAX_HANDSHAKE_BYTES = 1024;
 const DEFAULT_MAX_WORKER_JSON = 16 * 1024 * 1024;
 const WINDOWS_SYSTEM_ENV_KEYS = Object.freeze([
   "SystemRoot",
+  "SYSTEMDRIVE",
   "WINDIR",
   "COMSPEC",
   "PATHEXT",

@@ -189,6 +189,7 @@ module OmpWorker =
                 info.Environment.Clear()
                 for key, value in environment do info.Environment[key] <- value
                 info.Environment["PI_CODING_AGENT_DIR"] <- folder
+                info.Environment["PI_NATIVES_DIR"] <- Path.Combine(folder, "natives")
                 if OperatingSystem.IsWindows() then
                     info.Environment["TEMP"] <- folder
                     info.Environment["TMP"] <- folder

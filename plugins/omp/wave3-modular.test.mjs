@@ -8,7 +8,7 @@
 import { describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { join, resolve } from "node:path";
+import { join, posix, resolve } from "node:path";
 import { CONFIG_KEYS, plain, validateConfig } from "./remote-config.mjs";
 import { validateConfig as remoteValidateConfig } from "./remote.mjs";
 import {
@@ -177,9 +177,15 @@ describe("remote-config.mjs", () => {
     const minimal = deepFreeze({ version: 1, authDatabase: "state/agent.db" });
     const resolved = validateConfig(minimal, base);
 
-    expect(resolved.authDatabase).toBe(resolve(base, "state/agent.db"));
-    expect(resolved.modelsFile).toBe(resolve(base, "state/models.yml"));
-    expect(resolved.modelCache).toBe(resolve(base, "state/models.db"));
+    expect(resolved.authDatabase).toBe(posix.resolve(base, "state/agent.db"));
+    expect(resolved.modelsFile).toBe(posix.resolve(base, "state/models.yml"));
+    expect(resolved.modelCache).toBe(posix.resolve(base, "state/models.db"));
+
+    const nativeBase = join(tmpdir(), "zproxy-env");
+    const nativeResolved = validateConfig(minimal, nativeBase);
+    expect(nativeResolved.authDatabase).toBe(resolve(nativeBase, "state/agent.db"));
+    expect(nativeResolved.modelsFile).toBe(resolve(nativeBase, "state/models.yml"));
+    expect(nativeResolved.modelCache).toBe(resolve(nativeBase, "state/models.db"));
     expect(resolved.discovery).toBe("online-if-uncached");
     expect(resolved.aliases).toEqual({});
     expect(resolved.passthroughProviders).toEqual([]);
@@ -215,10 +221,10 @@ describe("remote-config.mjs", () => {
       }),
       base,
     );
-    expect(gwObj.shimsConfig).toBe(resolve(base, "cfg/shims.json"));
+    expect(gwObj.shimsConfig).toBe(posix.resolve(base, "cfg/shims.json"));
     expect(gwObj.maxRequestBytes).toBe(1024);
     expect(gwObj.defaultReservePct).toBe(0);
-    expect(gwObj.geminiWeb.binary).toBe(resolve(base, "bin/gw-worker"));
+    expect(gwObj.geminiWeb.binary).toBe(posix.resolve(base, "bin/gw-worker"));
     expect(gwObj.geminiWeb.concurrency).toBe(0);
     expect(gwObj.geminiWeb.saveHistory).toBe(true);
     expect(gwObj.geminiWeb.continueSession).toBe(false);

@@ -105,6 +105,7 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
   let geminiWeb;
   let geminiRemote;
   let closing;
+  let closed = false;
   const active = new Set();
   try {
     await mkdir(dirname(config.authDatabase), { recursive: true, mode: 0o700 });
@@ -146,7 +147,6 @@ export async function createRemoteGateway(input, { fetch: testFetch, routingFact
       worker: geminiRemoteWorker,
     });
     let refreshing;
-    let closed = false;
     let lastMissRefreshAt = 0;
     const refreshCooldownMs = Number.isFinite(missRefreshCooldownMs) ? Math.max(0, missRefreshCooldownMs) : 30_000;
     const refresh = (strategy = config.discovery) => refreshing ??= (async () => {

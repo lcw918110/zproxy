@@ -131,7 +131,28 @@ export class StateStore {
     this.statements = prepareStatements(db);
     this.statements.ensureMeta.run(new Date(this.now()).toISOString());
     // Written last: readers use it as the "every v3 step succeeded" marker.
-    db.prepare("INSERT OR REPLACE INTO metadata (name, value) VALUES ('state_features', ?)").run(STATUS_V3_FEATURE);
+    this.statements.writeMetaName.run("state_features", STATUS_V3_FEATURE);
+  }
+
+  #closeDb() {
+    for (const stmt of this.#affinityQueries.values()) {
+      try {
+        stmt?.finalize?.();
+      } catch {}
+    }
+    this.#affinityQueries.clear();
+    if (this.statements) {
+      for (const stmt of Object.values(this.statements)) {
+        try {
+          stmt?.finalize?.();
+        } catch {}
+      }
+    }
+    this.statements = null;
+    try {
+      this.db?.close();
+    } catch {}
+    this.db = null;
   }
 
   #refuse(kind, message) {
@@ -139,11 +160,7 @@ export class StateStore {
     this.fileLost = true;
     this.refusals.push({ kind, message });
     this.#reportOnce(kind, message);
-    try {
-      this.db?.close();
-    } catch {}
-    this.db = null;
-    this.statements = null;
+    this.#closeDb();
     try {
       const db = new Database(":memory:", { create: true });
       db.exec("PRAGMA busy_timeout=2000");
@@ -182,11 +199,7 @@ export class StateStore {
 
   close() {
     this.stop();
-    try {
-      this.db?.close();
-    } catch {}
-    this.db = null;
-    this.statements = null;
+    this.#closeDb();
   }
 
   // ---- capacity ----------------------------------------------------------
@@ -576,7 +589,14 @@ export class StateStore {
   #affinityQuery(count) {
     const cached = this.#affinityQueries.get(count);
     if (cached) return cached;
-    if (this.#affinityQueries.size > 32) this.#affinityQueries.clear();
+    if (this.#affinityQueries.size > 32) {
+      for (const stmt of this.#affinityQueries.values()) {
+        try {
+          stmt?.finalize?.();
+        } catch {}
+      }
+      this.#affinityQueries.clear();
+    }
     const placeholders = new Array(count).fill("?").join(",");
     const query = this.db.prepare(
       `SELECT unit_key AS unitKey, length FROM affinity

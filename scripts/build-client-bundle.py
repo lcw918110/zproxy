@@ -236,6 +236,22 @@ def audit_macos_macho_dependencies(paths: list[Path]) -> None:
                 )
 
 
+def is_link_or_junction(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def remove_link_or_junction(path: Path) -> None:
+    try:
+        path.unlink()
+    except IsADirectoryError:
+        os.rmdir(path)
+    except PermissionError:
+        if os.name == "nt":
+            os.rmdir(path)
+        else:
+            raise
+
+
 def materialize_all_symlinks(root: Path) -> None:
     """Replace internal symlinks with real files/directories so Windows .zip archives carry zero symlinks."""
     root = root.resolve(strict=True)
@@ -247,11 +263,14 @@ def materialize_all_symlinks(root: Path) -> None:
     ):
         if bin_links.exists():
             shutil.rmtree(bin_links)
-    native_workspace_dir = root / "omp/vendor/omp/packages/natives/native"
-    if native_workspace_dir.is_dir():
-        for node_entry in list(native_workspace_dir.glob("*.node")):
-            if node_entry.is_symlink() or node_entry.is_file():
-                node_entry.unlink()
+    for native_workspace_dir in (
+        root / "omp/vendor/omp/packages/natives/native",
+        root / "omp/node_modules/@oh-my-pi/pi-natives/native",
+    ):
+        if native_workspace_dir.is_dir():
+            for node_entry in list(native_workspace_dir.glob("*.node")):
+                if is_link_or_junction(node_entry) or node_entry.is_file():
+                    remove_link_or_junction(node_entry)
 
     visited_passes = 0
     while True:
@@ -260,7 +279,7 @@ def materialize_all_symlinks(root: Path) -> None:
             base = Path(dirpath)
             for name in dirnames + filenames:
                 candidate = base / name
-                if candidate.is_symlink():
+                if is_link_or_junction(candidate):
                     symlinks.append(candidate)
         if not symlinks:
             break
@@ -268,12 +287,12 @@ def materialize_all_symlinks(root: Path) -> None:
         if visited_passes > 8:
             raise RuntimeError("Cyclic or excessive symlink nesting in client bundle.")
         for link in symlinks:
-            if not link.is_symlink():
+            if not is_link_or_junction(link):
                 continue
             target = link.resolve(strict=True)
             if not target.is_relative_to(root):
                 raise RuntimeError(f"A bundle symlink points outside the bundle root: {link} -> {target}")
-            link.unlink()
+            remove_link_or_junction(link)
             if target.is_dir():
                 shutil.copytree(target, link, symlinks=False)
             else:
@@ -285,7 +304,7 @@ def check_links(root: Path) -> None:
     for directory, names, files in os.walk(root, followlinks=False):
         for name in names + files:
             path = Path(directory) / name
-            if path.is_symlink():
+            if is_link_or_junction(path):
                 target = path.resolve(strict=True)
                 if not target.is_relative_to(root):
                     raise RuntimeError(f"A bundle link points outside the bundle root: {path} -> {target}")
@@ -300,13 +319,22 @@ def copy_client_omp(destination: Path, target_name: str, materialize_links: bool
         if "/" in name or name in (".", "..") or not (PLUGIN / name).exists():
             raise RuntimeError(f"Invalid or missing runtime package entry: {name}")
 
+    native_workspace_src = (PLUGIN / "vendor/omp/packages/natives/native").resolve()
+
     def ignored(directory, names):
         ignored_names = {".git", ".cache", "__pycache__"}
+        if materialize_links:
+            ignored_names.add(".bin")
         current = Path(directory)
         if current == PLUGIN:
             ignored_names.update(set(names) - included)
         if current == PLUGIN / "forge":
             ignored_names.update({"venv", "site-packages"})
+        try:
+            if current.resolve() == native_workspace_src:
+                ignored_names.update(name for name in names if name.endswith(".node"))
+        except OSError:
+            pass
         return ignored_names.intersection(names)
 
     shutil.copytree(PLUGIN, destination, symlinks=True, ignore=ignored)
@@ -317,8 +345,8 @@ def copy_client_omp(destination: Path, target_name: str, materialize_links: bool
     if scope_dir.is_dir():
         for child in list(scope_dir.iterdir()):
             if child.name.startswith("pi-natives-") and child.name != target_leaf_name:
-                if child.is_symlink() or child.is_file():
-                    child.unlink()
+                if is_link_or_junction(child) or child.is_file():
+                    remove_link_or_junction(child)
                 else:
                     shutil.rmtree(child)
 
@@ -416,7 +444,7 @@ def write_zip(bundle_dir: Path, destination: Path, epoch: int) -> None:
             info.external_attr = (stat.S_IFDIR | 0o755) << 16
             zf.writestr(info, b"")
         for file_path in files:
-            if file_path.is_symlink():
+            if is_link_or_junction(file_path):
                 raise RuntimeError(f"Refusing to write unmaterialized symlink into .zip: {file_path}")
             arcname = file_path.relative_to(bundle_dir.parent).as_posix()
             info = zipfile.ZipInfo(arcname, date_time=dt)
@@ -581,7 +609,7 @@ def main() -> None:
             for dirpath, dirnames, filenames in os.walk(bundle_root, followlinks=False):
                 for entry_name in dirnames + filenames:
                     entry = Path(dirpath) / entry_name
-                    if entry.is_symlink():
+                    if is_link_or_junction(entry):
                         raise RuntimeError(f"Unmaterialized symlink remained in bundle: {entry}")
         else:
             check_links(bundle_root)

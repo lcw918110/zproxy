@@ -214,8 +214,12 @@ CREATE INDEX IF NOT EXISTS perf_period_minute ON perf (period, minute);
 
 function writeEpochMetadata(db, id, since) {
   const write = db.prepare("INSERT OR REPLACE INTO metadata (name, value) VALUES (?, ?)");
-  write.run("token_epoch", id);
-  if (typeof since === "string" && since.length > 0) write.run("token_epoch_since", since);
+  try {
+    write.run("token_epoch", id);
+    if (typeof since === "string" && since.length > 0) write.run("token_epoch_since", since);
+  } finally {
+    write.finalize();
+  }
 }
 
 /**

@@ -75,7 +75,9 @@ export async function resolveRealAgyBinary(
 			return env.AGY_SHIM_REAL.trim();
 		}
 		if (typeof ensureAgyInstalled === "function" && typeof agyGeminiDir === "function") {
-			const binDir = path.join(path.dirname(agyGeminiDir()), "bin");
+			const geminiDir = agyGeminiDir();
+			const pathOps = geminiDir.startsWith("/") && !geminiDir.includes("\\") ? path.posix : path;
+			const binDir = pathOps.join(pathOps.dirname(geminiDir), "bin");
 			return ensureAgyInstalled(binDir);
 		}
 	}

@@ -53,6 +53,8 @@ module Zstd =
             for name in systemNames do
                 if handle = 0n then
                     NativeLibrary.TryLoad(name, assembly, searchPath, &handle) |> ignore
+                if handle = 0n then
+                    NativeLibrary.TryLoad(name, &handle) |> ignore
             for candidate in fallbackPaths do
                 if handle = 0n && File.Exists(candidate) then
                     NativeLibrary.TryLoad(candidate, &handle) |> ignore
