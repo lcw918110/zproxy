@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the published Linux executable using loopback traffic only."""
+"""Check the published NativeAOT executable across Linux, macOS, and Windows using loopback traffic only."""
 
 import argparse
 import contextlib
@@ -151,6 +151,26 @@ def run(binary, timeout):
     processes = []
 
     def stop(process, strict):
+        if os.name == "nt":
+            used_ctrl_break = False
+            if process.poll() is None:
+                if hasattr(signal, "CTRL_BREAK_EVENT"):
+                    try:
+                        process.send_signal(signal.CTRL_BREAK_EVENT)
+                        used_ctrl_break = True
+                    except OSError:
+                        process.terminate()
+                else:
+                    process.terminate()
+            try:
+                code = process.wait(timeout=3 if used_ctrl_break else (remaining(10) if strict else 3))
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                code = process.wait(timeout=5)
+                used_ctrl_break = False
+            if strict and used_ctrl_break:
+                require(code == 0, f"The native process exited with status {code}.")
+            return
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)
         try:
@@ -205,8 +225,10 @@ def run(binary, timeout):
     def expired(*_):
         raise TimeoutError("The native smoke test reached its deadline.")
 
-    previous_alarm = signal.signal(signal.SIGALRM, expired)
-    signal.setitimer(signal.ITIMER_REAL, timeout)
+    has_sigalrm = hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")
+    previous_alarm = signal.signal(signal.SIGALRM, expired) if has_sigalrm else None
+    if has_sigalrm:
+        signal.setitimer(signal.ITIMER_REAL, timeout)
     with tempfile.TemporaryDirectory(prefix="zproxy-native-") as temporary:
         logs = []
         phase = "starting native processes"
@@ -215,9 +237,13 @@ def run(binary, timeout):
                 log = Path(temporary) / f"{name}.log"
                 logs.append(log)
                 with log.open("wb") as output:
+                    popen_kwargs = {}
+                    if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+                        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
                     process = subprocess.Popen(
                         [str(binary), name, "--max-streams", "2", "--stream-window-bytes", "16384"] + arguments,
                         env=process_environment, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                        **popen_kwargs,
                     )
                 processes.append(process)
                 return process
@@ -383,8 +409,9 @@ def run(binary, timeout):
                 print("Origin:", origin_errors.get_nowait())
             raise
         finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous_alarm)
+            if has_sigalrm:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, previous_alarm)
             release.set()
             for process in reversed(processes):
                 stop(process, False)
@@ -399,7 +426,7 @@ def main():
     parser.add_argument("--timeout", type=float, default=60)
     arguments = parser.parse_args()
     binary = arguments.binary.resolve()
-    if not binary.is_file() or not os.access(binary, os.X_OK):
+    if not binary.is_file() or (os.name != "nt" and not os.access(binary, os.X_OK)):
         parser.error("--binary must be an executable file.")
     if not 0 < arguments.timeout <= 300:
         parser.error("--timeout must be greater than 0 and at most 300 seconds.")

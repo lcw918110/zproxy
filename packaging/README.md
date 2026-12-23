@@ -89,3 +89,29 @@ the split OMP and AG flows against isolated fake upstreams. These flows check
 streaming before EOF, concurrent requests, remote credentials, public reports,
 signature recovery, and clean worker shutdown. A successful image upload
 requires all these checks to pass.
+
+## macOS and Windows client bundles
+
+For macOS (`osx-arm64`, `osx-x64`) and Windows (`win-x64`, `win-arm64`) clients,
+`scripts/build-client-bundle.py` packs a self-contained portable client archive
+(`zproxy-omp-client-<target>.tar.gz` on macOS/POSIX, zero-symlink
+`zproxy-omp-client-<target>.zip` on Windows) alongside `.sha256` and
+`.bundle.json` provenance sidecars:
+
+| Path inside `zproxy-omp-client-<target>/` | Purpose |
+| --- | --- |
+| `ZProxy` or `ZProxy.exe` | NativeAOT core executable |
+| `lib/libzstd.1.dylib` or `lib/libzstd.dll` | ABI-verified native Zstd shared library loaded automatically from `./lib` |
+| `omp/bin/bun` or `omp/bin/bun.exe` | Target-matched bundled Bun executable |
+| `omp/` | Client OMP decoder runtime, single target `@oh-my-pi/pi-natives-*` addon, `agy-fix`, and `forge/site-packages` |
+| `bundle.json` | Target, binary, addon, zstd, Forge, and upstream commit/checksum provenance |
+| `licenses/` | Runtime notices for zproxy, .NET, Zstd, Bun, OMP, shims, and Forge |
+
+Because `Omp.fs` resolves `./omp` and `./omp/bin/bun(.exe)` relative to
+`AppContext.BaseDirectory`, extracted client bundles run directly with
+`./ZProxy client --server http(s)://... --uuid-file /path/to/uuid --omp` without
+extra path flags or host Bun/.NET installations. `scripts/smoke-client-bundle.py`
+verifies sidecar digests, binary Mach-O/PE ABI headers, zero external Homebrew
+dylib linkage on macOS, zero symlinks in Windows `.zip` bundles, hermetic
+ordinary proxy forwarding, `--uuid-file` BOM/CRLF handling, streaming OMP SSE,
+and the Python Forge tool-call callback loop before CI uploads the bundle.

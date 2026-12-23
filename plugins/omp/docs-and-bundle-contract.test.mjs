@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join, normalize, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const OMP_DIR = dirname(fileURLToPath(import.meta.url));
@@ -113,7 +113,7 @@ const EXCLUDED_TOP_DIRS = new Set(["node_modules", "vendor", "forge", "bin", "pl
 function walkProductionMjs(rootDir, currentDir = rootDir, out = []) {
   for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
     const fullPath = join(currentDir, entry.name);
-    const rel = relative(rootDir, fullPath);
+    const rel = relative(rootDir, fullPath).replaceAll("\\", "/");
     const top = rel.split("/")[0];
     if (currentDir === rootDir && EXCLUDED_TOP_DIRS.has(top)) continue;
     if (entry.name === ".git" || entry.name === "__pycache__" || entry.name === ".cache") continue;
@@ -322,7 +322,7 @@ describe("Wave 5 contract: docs/OMP_PARITY.md and AGENTS.md consistency", () => 
     for (const { raw, target } of extractRelativeMarkdownLinks(text)) {
       const resolved = resolve(docDir, target);
       const relToRoot = relative(REPO_ROOT, resolved);
-      if (relToRoot.startsWith("..") || !existsSync(resolved)) {
+      if (relToRoot.startsWith("..") || isAbsolute(relToRoot) || !existsSync(resolved)) {
         broken.push(`${raw} -> ${relToRoot}`);
       }
     }
@@ -407,7 +407,7 @@ describe("Wave 5 contract: AppImage bundle whitelist (plugins/omp/package.json f
       if (!fileSet.has(top)) continue;
       const source = readFileSync(join(OMP_DIR, rel), "utf8");
       for (const spec of extractRelativeImportSpecifiers(source)) {
-        const resolved = normalize(join(dirname(rel), spec));
+        const resolved = normalize(join(dirname(rel), spec)).replaceAll("\\", "/");
         if (resolved.startsWith("..")) {
           brokenImports.push(`${rel} -> ${spec} (escapes plugins/omp)`);
           continue;

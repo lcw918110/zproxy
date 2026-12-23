@@ -53,7 +53,7 @@
       "@tailwindcss/vite": "^4.3.5",
       "@types/babel__generator": "^7.27.0",
       "@types/babel__traverse": "^7.28.0",
-      "@types/bun": "^1.4.5",
+      "@types/bun": "^1.5.0",
       "@types/react": "^19.3.1",
       "@types/react-dom": "^19.2.3",
       "fastembed": "3.0.0",
@@ -80,8 +80,15 @@
     }
   },
   "dependencies": {
-    "@oh-my-pi/pi-coding-agent": "workspace:*",
-    "@oh-my-pi/pi-natives-linux-x64": "19.8.2"
+    "@oh-my-pi/pi-coding-agent": "workspace:*"
+  },
+  "optionalDependencies": {
+    "@oh-my-pi/pi-natives-darwin-arm64": "19.8.9",
+    "@oh-my-pi/pi-natives-darwin-x64": "19.8.9",
+    "@oh-my-pi/pi-natives-linux-arm64": "19.8.9",
+    "@oh-my-pi/pi-natives-linux-x64": "19.8.9",
+    "@oh-my-pi/pi-natives-win32-arm64": "19.8.9",
+    "@oh-my-pi/pi-natives-win32-x64": "19.8.9"
   },
   "files": [
     "contract.mjs",
@@ -128,6 +135,6 @@
     "plugins"
   ],
   "scripts": {
-    "test": "./bin/bun test ./*.test.mjs ./agy-fix/tests/*.test.mjs ./router/*.test.mjs --timeout 30000"
+    "test": "bun test ./*.test.mjs ./agy-fix/tests/*.test.mjs ./router/*.test.mjs --timeout 30000"
   }
 }

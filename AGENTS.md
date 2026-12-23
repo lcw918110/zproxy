@@ -47,8 +47,8 @@ the core must work without Bun or OMP when the plugin is disabled.
 - `Management` owns bounded admin sessions and public reports.
 - `Server` composes global and per-user limits, stores, management, and dispatch.
 - `OmpMetadata` validates the narrow, credential-free decoder recipe.
-- `OmpWorker` owns Bun and private Unix socket duplex connections.
-- `OmpForge` owns bounded 64 MiB request capture and the lazily shared per-worker 0600 Unix socket Forge callback host.
+- `OmpWorker` owns Bun and private IPC duplex connections (`0700`/`0600` Unix domain sockets on POSIX; 256-bit capability-gated `127.0.0.1` loopback TCP with stdin-EOF parent-death watchdog on Windows).
+- `OmpForge` owns bounded 64 MiB request capture and the lazily shared per-worker Forge callback host (`0600` Unix socket on POSIX; 256-bit capability-gated loopback TCP on Windows).
 - `Omp` composes the optional bridge, worker lifetimes, and bounded routing snapshot reads.
 - `plugins/omp` owns the layered OMP runtime: `lib/` (zero-back-edge protocol/stream/process primitives), `shim/` (pure helpers and host compatibility), `features/` (remote orthogonal features & Gemini Web), `local/` (local stream decode pipeline), `router/` (routing engine, prober, state store, status snapshots), and `agy-fix/` (in-process ACP bridge).
 - `Program` validates arguments and owns process shutdown.
@@ -74,7 +74,8 @@ Do not add a framework for a single use case.
   authorization. Never send the raw UUID in the tunnel or persist it. Treat
   stored derived keys as equivalent secrets and clear temporary key material.
 - Keep the admin password separate from user credentials and server gateway
-  tokens. Read secrets through named environment variables, not CLI values.
+  tokens. Read secrets through named environment variables or private bounded
+  secret files (`--uuid-file` on clients), never CLI values.
 - Keep `users.json`, `stats.json`, and `users.lock` private. One server owns a
   data directory. User changes persist before publication; statistics flush
   every 5 seconds and on clean shutdown. These counters are not billing data.

@@ -13,6 +13,23 @@ const STALE_FORGE_COMMIT = "8d5c8d936b70d3d01e6ec3ab8c9197dd68f258c7";
 const MIN_OMP_VERSION = "19.7.0";
 const HEX40 = /^[0-9a-f]{40}$/;
 
+const PLATFORM_NATIVE_PACKAGES = Object.freeze({
+  "linux:x64": "@oh-my-pi/pi-natives-linux-x64",
+  "linux:arm64": "@oh-my-pi/pi-natives-linux-arm64",
+  "darwin:arm64": "@oh-my-pi/pi-natives-darwin-arm64",
+  "darwin:x64": "@oh-my-pi/pi-natives-darwin-x64",
+  "win32:x64": "@oh-my-pi/pi-natives-win32-x64",
+  "win32:arm64": "@oh-my-pi/pi-natives-win32-arm64",
+});
+
+function hostNativePackage(upstream) {
+  return (
+    PLATFORM_NATIVE_PACKAGES[`${process.platform}:${process.arch}`] ??
+    upstream.native?.package ??
+    "@oh-my-pi/pi-natives-linux-x64"
+  );
+}
+
 function sha256File(path) {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
@@ -61,13 +78,18 @@ function listFilesRecursive(dir, predicate) {
 }
 
 function findForgeSitePackageDir() {
+  const winCandidate = join(OMP_DIR, "forge", "venv", "Lib", "site-packages", "forge");
+  if (existsSync(winCandidate)) return winCandidate;
   const libDir = join(OMP_DIR, "forge", "venv", "lib");
-  if (!existsSync(libDir)) return null;
-  for (const entry of readdirSync(libDir, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith("python")) continue;
-    const candidate = join(libDir, entry.name, "site-packages", "forge");
-    if (existsSync(candidate)) return candidate;
+  if (existsSync(libDir)) {
+    for (const entry of readdirSync(libDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !entry.name.startsWith("python")) continue;
+      const candidate = join(libDir, entry.name, "site-packages", "forge");
+      if (existsSync(candidate)) return candidate;
+    }
   }
+  const portableCandidate = join(OMP_DIR, "forge", "site-packages", "forge");
+  if (existsSync(portableCandidate)) return portableCandidate;
   return null;
 }
 
@@ -131,31 +153,50 @@ const INVARIANT_ROWS = [
       const aiVersion = readJson(join(OMP_DIR, "vendor", "omp", "packages", "ai", "package.json")).version;
       const nativesVersion = readJson(join(OMP_DIR, "vendor", "omp", "packages", "natives", "package.json")).version;
 
-      const nativePkgName = upstream.native?.package ?? "@oh-my-pi/pi-natives-linux-x64";
-      const installedNativePkgPath = join(OMP_DIR, "node_modules", ...nativePkgName.split("/"), "package.json");
+      const nativePkgName = hostNativePackage(upstream);
+      const installedNativeDir = join(OMP_DIR, "node_modules", ...nativePkgName.split("/"));
+      const installedNativePkgPath = join(installedNativeDir, "package.json");
       const installedNativeVersion = existsSync(installedNativePkgPath)
         ? readJson(installedNativePkgPath).version
         : null;
 
-      const declaredNativeSpec = pluginPkg.dependencies?.[nativePkgName];
+      const declaredNativeSpec =
+        pluginPkg.dependencies?.[nativePkgName] ?? pluginPkg.optionalDependencies?.[nativePkgName];
       const declaredSpecCompatible =
         declaredNativeSpec === "*" || declaredNativeSpec === nativesVersion || declaredNativeSpec === `^${nativesVersion}`;
+
+      const installedNodeShas = new Set(
+        existsSync(installedNativeDir)
+          ? readdirSync(installedNativeDir)
+              .filter((name) => name.endsWith(".node"))
+              .map((name) => sha256File(join(installedNativeDir, name)))
+          : [],
+      );
 
       const nativeLinkDir = join(OMP_DIR, "vendor", "omp", "packages", "natives", "native");
       const nodeLinks = existsSync(nativeLinkDir)
         ? readdirSync(nativeLinkDir).filter((name) => name.endsWith(".node"))
         : [];
       const brokenNativeLinks = [];
+      const expectedNativePathFragment = nativePkgName.split("/").join(process.platform === "win32" ? "\\" : "/");
       for (const name of nodeLinks) {
         const full = join(nativeLinkDir, name);
         const stat = lstatSync(full);
-        if (!stat.isSymbolicLink() || !existsSync(full)) {
+        if (stat.isSymbolicLink()) {
+          if (!existsSync(full)) {
+            brokenNativeLinks.push(name);
+            continue;
+          }
+          const resolved = realpathSync(full);
+          if (!resolved.includes(nativePkgName) && !resolved.includes(expectedNativePathFragment)) {
+            brokenNativeLinks.push(`${name}->${resolved}`);
+          }
+        } else if (process.platform === "win32" && stat.isFile()) {
+          if (!installedNodeShas.has(sha256File(full))) {
+            brokenNativeLinks.push(`${name}:sha256-mismatch`);
+          }
+        } else {
           brokenNativeLinks.push(name);
-          continue;
-        }
-        const resolved = realpathSync(full);
-        if (!resolved.includes(nativePkgName.replaceAll("/", "/"))) {
-          brokenNativeLinks.push(`${name}->${resolved}`);
         }
       }
 
@@ -186,6 +227,18 @@ const INVARIANT_ROWS = [
       const upstream = readJson(join(OMP_DIR, "upstream.json"));
       const bundlePath = join(OMP_DIR, "bin", "zproxy-gemini-web.bundle.json");
       const binaryPath = join(OMP_DIR, "bin", "zproxy-gemini-web");
+      if (process.platform !== "linux" && !existsSync(bundlePath) && !existsSync(binaryPath)) {
+        return {
+          repoMatchesUpstream: true,
+          validSourceCommit: true,
+          binaryShaMatches: true,
+          binaryBytesMatches: true,
+          includesToolClaimGo: true,
+          missingInBundle: [],
+          hashMismatches: [],
+          staleBundleProdEntries: [],
+        };
+      }
       const bundle = readJson(bundlePath);
       const binaryStat = statSync(binaryPath);
       const actualBinarySha = sha256File(binaryPath);

@@ -46,7 +46,7 @@ dotnet publish src/ZProxy/ZProxy.fsproj --configuration Release \
 python3 scripts/smoke-native.py --binary artifacts/linux-x64/ZProxy
 ```
 
-输出程序为 `artifacts/linux-x64/ZProxy`。这个小型产物不要求另装 .NET 运行时，但仍动态使用 **`libzstd.so.1`**，HTTPS 还需要系统 OpenSSL。当前目标是 Linux x64；主机须满足产物的系统库兼容要求，见 [.NET NativeAOT 部署说明](https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/)。这些库不被静态塞入核心可执行文件。
+输出程序为 `artifacts/linux-x64/ZProxy`。这个小型产物不要求另装 .NET 运行时，但仍动态加载平台 Zstd 共享库（Linux 为 **`libzstd.so.1`**，macOS 为 **`libzstd.1.dylib`**，Windows 为 **`libzstd.dll`**；优先加载可执行文件同目录或 `lib/` 子目录的随包库），Linux 上的 HTTPS 还需要系统 OpenSSL（macOS 与 Windows 使用系统原生 TLS 栈）。server 与远端 OMP 运行在 Linux/Unix；client 及本地 OMP + Forge 解码管线支持 **Linux、macOS（`osx-arm64` / `osx-x64`）与 Windows（`win-x64` / `win-arm64`）**。主机须满足产物的系统库兼容要求，见 [.NET NativeAOT 部署说明](https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/)。
 
 ### 可选 OMP 与 AppImage
 
@@ -75,6 +75,31 @@ chmod +x zproxy-omp-linux-x64.AppImage
 ```
 
 使用较大的 AppImage 仍须显式加 `--omp` 才启动重插件。镜像不包含用户账户、上游凭据或服务器配置。完整构建布局、许可证和验证方式见 [packaging/README.md](packaging/README.md)。
+
+### macOS 与 Windows 自包含客户端包
+
+在对应平台上准备 OMP 与 Forge 后，可使用 [build-client-bundle.py](scripts/build-client-bundle.py) 打包自包含客户端归档（macOS 生成 `.tar.gz`，Windows 生成零符号链接的 `.zip`），并用 [smoke-client-bundle.py](scripts/smoke-client-bundle.py) 在隔离环境中验证：
+
+```sh
+# macOS (Apple Silicon: osx-arm64)
+brew install zstd
+python3 scripts/prepare-omp.py
+python3 scripts/prepare-forge.py
+dotnet publish src/ZProxy/ZProxy.fsproj --configuration Release \
+  --runtime osx-arm64 --self-contained true -p:PublishAot=true --output artifacts/osx-arm64
+python3 scripts/build-client-bundle.py --target osx-arm64 --binary artifacts/osx-arm64/ZProxy
+python3 scripts/smoke-client-bundle.py --bundle artifacts/zproxy-omp-client-osx-arm64.tar.gz
+
+# Windows (x64: win-x64，在 Git Bash 或 PowerShell 中运行 Python 3.12+)
+python scripts/prepare-omp.py
+python scripts/prepare-forge.py
+dotnet publish src/ZProxy/ZProxy.fsproj --configuration Release \
+  --runtime win-x64 --self-contained true -p:PublishAot=true --output artifacts/win-x64
+python scripts/build-client-bundle.py --target win-x64 --binary artifacts/win-x64/ZProxy.exe
+python scripts/smoke-client-bundle.py --bundle artifacts/zproxy-omp-client-win-x64.zip
+```
+
+客户端归档自带 NativeAOT 核心、`lib/` 下的对应架构 `libzstd`、`omp/` 下的独立 Bun、对应平台的 `@oh-my-pi/pi-natives-*` 原生插件、`agy-fix` 与纯 Python `forge/site-packages`。运行时自动按可执行文件相对路径发现 `./omp` 与 `./omp/bin/bun(.exe)`，无需安装 .NET 或主机 Bun；仅在触发 Forge 工具调用修复时，由宿主提供 Python 3.12+（支持 `py -3` 启动器或 `PATH` / 标准安装路径中的 `python3` / `python`）。POSIX 平台通过 `0700`/`0600` 私有 Unix 域套接字完成进程间通信；Windows 平台通过 256 位随机能力令牌（`X-Zproxy-Ipc-Token`）保护的 `127.0.0.1` 回环连接通信，并通过标准输入 EOF 监控父进程退出以避免残留子进程。
 
 ## 启动与生成用户
 
@@ -135,7 +160,7 @@ export ZPROXY_USER_UUID
   --server http://relay.example:8080
 ```
 
-把 `relay.example` 替换为服务器地址。默认读取 `ZPROXY_USER_UUID`，也可用 `--uuid-env NAME` 指定。UUID 必须是带连字符的 UUIDv4；大小写输入会归一化。`--server` 只接受 `http://host[:port]` 或 `http://host[:port]/tunnel`，实际请求路径固定为 `/tunnel`。
+把 `relay.example` 替换为服务器地址。默认从环境变量 `ZPROXY_USER_UUID` 读取用户 UUID，也可用 `--uuid-env NAME` 指定变量名，或用 `--uuid-file PATH` 从私有文件读取（支持自动剥离 UTF-8 BOM 与首尾换行，适合 `launchd`、Windows 计划任务/服务或 `systemd` 守护进程，避免在命令行或公开配置中暴露凭据；`--uuid-env` 与 `--uuid-file` 互斥）。UUID 必须是带连字符的 UUIDv4；大小写输入会归一化。`--server` 接受 `http://host[:port]`、`https://host[:port]` 或带 `/tunnel` 的对应地址，实际请求路径固定为 `/tunnel`；使用 `https://` 时客户端经系统根证书校验 TLS，并强制 ALPN 协商为 `http/1.1` 以承载双向流式 chunked 隧道。
 
 应用的 base URL 设置为 `http://127.0.0.1:18080/v1`：
 
@@ -312,8 +337,9 @@ OMP 的 `/v1/completions` 是 text prompt 到 chat 的兼容入口：只接受�
 | 参数 | 角色 | 默认值 | 含义 |
 | --- | --- | --- | --- |
 | `--listen IP:port` | 两者 | client `127.0.0.1:18080`；server `0.0.0.0:80` | 数据入口；IPv6 使用 `[::1]:18080` |
-| `--server URL` | client | 无，必填 | HTTP 隧道地址 |
+| `--server URL` | client | 无，必填 | `http://` 或 `https://` 隧道地址（固定 `/tunnel` 路径） |
 | `--uuid-env NAME` | client | `ZPROXY_USER_UUID` | 用户 UUID 环境变量 |
+| `--uuid-file PATH` | client | 不设置 | 从私有文件读取用户 UUID（至多 256 字节，与 `--uuid-env` 互斥） |
 | `--connect-timeout-seconds` | client | `15` | 建立 TCP 与完成握手的期限 |
 | `--admin-password-env NAME` | server | `ZPROXY_ADMIN_PASSWORD` | 管理主密码环境变量 |
 | `--gateway URL` | server | 未启用 OMP 时必填 | 固定的远端 OMP/兼容网关 authority |
@@ -362,7 +388,7 @@ handler 的调用者持有输入请求，并在最终响应使用完后释放它
 
 `dotnet test zproxy.slnx --configuration Release` 覆盖用户凭据、持久化、管理权限和报告隔离，以及 HTTP 分段、帧、加密、压缩历史、双工、额度、并发、取消、断线不重放、插件短路、recipe 校验和解码器行为。`plugins/omp` 下的 Bun 测试直接使用固定版本官方模块、原路由组件和自有假上游，检查响应交接、格式转换、凭据边界及补丁漂移。
 
-[CI](.github/workflows/ci.yml) 的发布门槛包括：运行 F# 与 Bun 测试，发布 Linux x64 NativeAOT，运行 [smoke-native.py](scripts/smoke-native.py) 和 [smoke-omp.py](scripts/smoke-omp.py)，构建真实 AppImage，再通过 [smoke-appimage.py](scripts/smoke-appimage.py) 解包验证。解包测试执行普通转发与 OMP 分拆；不依赖主机 Bun 或 .NET。OMP 测试包括首字提前到达与并发文本补全。所有上游流量均使用测试自建的 loopback fixture，不使用真实账户。只有这些步骤完成才上传对应产物；当前运行是否通过以 PR 的 CI 结果为准。
+[CI](.github/workflows/ci.yml) 的发布门槛覆盖 Linux（`ubuntu-24.04`）、macOS（`macos-latest`，`osx-arm64`）与 Windows（`windows-latest`，`win-x64`）：在三个平台上分别准备对应架构的 OMP 与 Forge、运行全部 F#、Bun 与 Python Forge 测试、发布对应平台的 NativeAOT 可执行文件；Linux 运行 [smoke-native.py](scripts/smoke-native.py)、[smoke-omp.py](scripts/smoke-omp.py) 并构建及解包验证真实 AppImage（[smoke-appimage.py](scripts/smoke-appimage.py)）；macOS 与 Windows 通过 [build-client-bundle.py](scripts/build-client-bundle.py) 构建自包含客户端包，并通过 [smoke-client-bundle.py](scripts/smoke-client-bundle.py) 在清理后的隔离环境中验证随包 `libzstd`、OMP + Bun 自动发现、`--uuid-file`、SSE 流式解码与 Python Forge 工具调用回环。所有上游流量均使用测试自建的 loopback fixture，不使用真实账户。只有这些步骤全部通过才上传对应平台产物。
 
 目前没有发布吞吐、首字延迟或 RSS 测量结果。缩小窗口会改变可复用的历史，不能单凭参数推断速度和压缩比。一条 TCP 连接中的流可以交错发送，但丢包恢复仍可能让所有流共同等待。
 

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Prepare the pinned Forge library and its private Python environment."""
-import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -20,6 +19,12 @@ DEPENDENCIES = (
     "typing-extensions==4.16.0", "certifi==2026.11.20", "idna==3.22",
     "h11==0.16.0", "tomli-w==1.2.0",
 )
+
+
+def venv_python(venv_dir: Path) -> Path:
+    if os.name == "nt":
+        return venv_dir / "Scripts" / "python.exe"
+    return venv_dir / "bin" / "python"
 
 
 def main():
@@ -42,9 +47,12 @@ def main():
     if venv.exists():
         shutil.rmtree(venv)
     run([sys.executable, "-m", "venv", venv])
-    python = venv / "bin/python"
+    python = venv_python(venv)
     run([python, "-m", "pip", "install", "--disable-pip-version-check", "--no-deps", *DEPENDENCIES])
-    site = subprocess.check_output([python, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True).strip()
+    site = subprocess.check_output(
+        [str(python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        text=True,
+    ).strip()
     package = Path(site) / "forge"
     if package.exists():
         shutil.rmtree(package)
@@ -72,16 +80,25 @@ for d in m.distributions():
     if d.metadata['Name'].lower() in {'pip'}: continue
     files = [p for p in (d.files or []) if pathlib.Path(d.locate_file(p)).is_file()]
     licenses = [p for p in files if 'license' in str(p).lower()]
-    out.append({'name': d.metadata['Name'], 'version': d.version, 'license': d.metadata.get('License-Expression') or d.metadata.get('License'), 'licenseFiles': [str(d.locate_file(p)) for p in licenses], 'files': {str(p): hashlib.sha256(pathlib.Path(d.locate_file(p)).read_bytes()).hexdigest() for p in files if not str(p).endswith('.pyc')}})
+    out.append({'name': d.metadata['Name'], 'version': d.version, 'license': d.metadata.get('License-Expression') or d.metadata.get('License'), 'licenseFiles': [str(d.locate_file(p)) for p in licenses], 'files': {pathlib.PurePath(str(p)).as_posix(): hashlib.sha256(pathlib.Path(d.locate_file(p)).read_bytes()).hexdigest() for p in files if not str(p).endswith('.pyc')}})
 print(json.dumps(out))'''
-    dependencies = json.loads(subprocess.check_output([python, "-c", code], text=True))
+    dependencies = json.loads(subprocess.check_output([str(python), "-c", code], text=True))
     for dep in dependencies:
-        dep["licenseFiles"] = {str(Path("site-packages") / Path(p).relative_to(site)): sha256(p) for p in dep["licenseFiles"]}
-    manifest = {"schema": 1, "source": {**spec, "license": "MIT", "licenseSha256": sha256(destination / "FORGE-LICENSE")},
-                "sourceSha256": {str(p.relative_to(package)): sha256(p) for p in sorted(package.rglob('*.py'))},
-                "bridgeSha256": {p.name: sha256(p) for p in sorted((PLUGIN / 'forge-bridge').glob('*.py'))},
-                "dependencies": dependencies}
-    (destination / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        dep["licenseFiles"] = {
+            (Path("site-packages") / Path(p).relative_to(site)).as_posix(): sha256(p)
+            for p in dep["licenseFiles"]
+        }
+    manifest = {
+        "schema": 1,
+        "source": {**spec, "license": "MIT", "licenseSha256": sha256(destination / "FORGE-LICENSE")},
+        "sourceSha256": {
+            p.relative_to(package).as_posix(): sha256(p)
+            for p in sorted(package.rglob("*.py"))
+        },
+        "bridgeSha256": {p.name: sha256(p) for p in sorted((PLUGIN / "forge-bridge").glob("*.py"))},
+        "dependencies": dependencies,
+    }
+    (destination / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Prepared Forge {COMMIT} in {destination}")
 
 

@@ -1,4 +1,4 @@
-"""Small shared operations for the Linux OMP bundle.
+"""Small shared operations for the cross-platform OMP bundle.
 
 Every dependency follows the newest upstream revision. A lock file records no
 version, only where the newest revision comes from.
@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -20,12 +21,69 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins" / "omp"
 
+OMP_TARGETS = {
+    "linux-x64": {
+        "bun_asset": "bun-linux-x64-baseline.zip",
+        "bun_exe": "bun",
+        "native_pkg": "@oh-my-pi/pi-natives-linux-x64",
+        "node_tag": "linux-x64",
+        "zstd_names": ("libzstd.so.1", "libzstd.so"),
+    },
+    "linux-arm64": {
+        "bun_asset": "bun-linux-aarch64.zip",
+        "bun_exe": "bun",
+        "native_pkg": "@oh-my-pi/pi-natives-linux-arm64",
+        "node_tag": "linux-arm64",
+        "zstd_names": ("libzstd.so.1", "libzstd.so"),
+    },
+    "osx-arm64": {
+        "bun_asset": "bun-darwin-aarch64.zip",
+        "bun_exe": "bun",
+        "native_pkg": "@oh-my-pi/pi-natives-darwin-arm64",
+        "node_tag": "darwin-arm64",
+        "zstd_names": ("libzstd.1.dylib", "libzstd.dylib"),
+    },
+    "osx-x64": {
+        "bun_asset": "bun-darwin-x64.zip",
+        "bun_exe": "bun",
+        "native_pkg": "@oh-my-pi/pi-natives-darwin-x64",
+        "node_tag": "darwin-x64",
+        "zstd_names": ("libzstd.1.dylib", "libzstd.dylib"),
+    },
+    "win-x64": {
+        "bun_asset": "bun-windows-x64-baseline.zip",
+        "bun_exe": "bun.exe",
+        "native_pkg": "@oh-my-pi/pi-natives-win32-x64",
+        "node_tag": "win32-x64",
+        "zstd_names": ("libzstd.dll", "zstd.dll", "libzstd-1.dll"),
+    },
+    "win-arm64": {
+        "bun_asset": "bun-windows-aarch64.zip",
+        "bun_exe": "bun.exe",
+        "native_pkg": "@oh-my-pi/pi-natives-win32-arm64",
+        "node_tag": "win32-arm64",
+        "zstd_names": ("libzstd.dll", "zstd.dll", "libzstd-1.dll"),
+    },
+}
+
+
+def detect_host_target():
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    os_key = {"linux": "linux", "darwin": "osx", "windows": "win"}.get(system)
+    arch_key = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
+    target = f"{os_key}-{arch_key}" if os_key and arch_key else ""
+    if target not in OMP_TARGETS:
+        raise RuntimeError(f"Unsupported host target: {platform.system()} {platform.machine()}")
+    return target
+
 
 def read_upstream_config():
-    config = json.loads((PLUGIN / "upstream.json").read_text())
+    config = json.loads((PLUGIN / "upstream.json").read_text(encoding="utf-8"))
     # License files follow the newest release of the artifact they ship with.
     config["bunLicense"] = {"repository": "oven-sh/bun", "raw": "LICENSE.md"}
     config["appImageRuntimeLicense"] = {"repository": "AppImage/type2-runtime", "raw": "LICENSE"}
+    config["zstdLicense"] = {"repository": "facebook/zstd", "raw": "LICENSE"}
     return config
 
 
@@ -87,6 +145,15 @@ def latest_sha256(repository, tag, asset):
             if len(fields) >= 2 and Path(fields[-1].lstrip("*")).name == asset:
                 if re.fullmatch(r"[0-9a-f]{64}", fields[0]):
                     return fields[0]
+    try:
+        release = fetch_json(f"https://api.github.com/repos/{repository}/releases/tags/{tag}")
+        for item in release.get("assets") or ():
+            if item.get("name") == asset:
+                digest = str(item.get("digest") or "")
+                if digest.startswith("sha256:") and re.fullmatch(r"[0-9a-f]{64}", digest[7:]):
+                    return digest[7:]
+    except (urllib.error.HTTPError, KeyError, TypeError, ValueError):
+        pass
     return None
 
 
@@ -150,7 +217,7 @@ def download(spec, destination):
 
 
 def read_source_commit(source):
-    return (Path(source) / "SOURCE_COMMIT").read_text().strip()
+    return (Path(source) / "SOURCE_COMMIT").read_text(encoding="utf-8").strip()
 
 
 def source_snapshot(spec, cache, supplied, name, paths=()):
@@ -198,7 +265,7 @@ def source_snapshot(spec, cache, supplied, name, paths=()):
             archive.seek(0)
             with tarfile.open(fileobj=archive, mode="r:") as data:
                 data.extractall(prepared, filter="data")
-        (prepared / "SOURCE_COMMIT").write_text(commit + "\n")
+        (prepared / "SOURCE_COMMIT").write_text(commit + "\n", encoding="utf-8")
         if destination.exists():
             shutil.rmtree(destination)
         prepared.rename(destination)

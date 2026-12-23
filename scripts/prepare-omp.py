@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the newest OMP sources and production dependencies."""
+"""Prepare the newest OMP sources and production dependencies for the active or selected target."""
 
 import argparse
 import json
@@ -9,94 +9,132 @@ import shutil
 import subprocess
 import zipfile
 
-from bundle_support import (PLUGIN, ROOT, download_file, read_source_commit, read_upstream_config, resolve, run,
-                            source_snapshot)
+from bundle_support import (
+    OMP_TARGETS,
+    PLUGIN,
+    ROOT,
+    detect_host_target,
+    download_file,
+    read_source_commit,
+    read_upstream_config,
+    resolve,
+    run,
+    source_snapshot,
+)
 
 
 def version_tuple(text):
     return tuple(int(part) for part in text.split(".") if part.isdigit())
 
 
-def prepare_bun(config, cache, supplied):
-    spec = config["bun"]
+def prepare_bun(config, target_name, cache, supplied, verify_execution=True):
+    target_spec = OMP_TARGETS[target_name]
+    bun_exe = target_spec["bun_exe"]
+    spec = dict(config["bun"], asset=target_spec["bun_asset"])
     if supplied:
         binary = Path(supplied).resolve()
     else:
         resolved = resolve(spec)
         asset = Path(spec["asset"])
         archive = download_file(resolved["url"], cache / "bun" / asset.name, resolved["sha256"])
-        binary = cache / "bun" / Path(resolved["tag"]).name / "bun"
+        binary = cache / "bun" / Path(resolved["tag"]).name / target_name / bun_exe
         binary.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(archive) as source:
-            binary.write_bytes(source.read(f"{asset.stem}/bun"))
-        binary.chmod(0o755)
-    version = subprocess.check_output([str(binary), "--version"], text=True).strip()
-    if version_tuple(version) < version_tuple(spec["minimumVersion"]):
-        raise RuntimeError(f"Bun {version} is older than the supported {spec['minimumVersion']}.")
+            member = f"{asset.stem}/{bun_exe}"
+            if member not in source.namelist():
+                matches = [name for name in source.namelist() if Path(name).name == bun_exe]
+                if len(matches) != 1:
+                    raise RuntimeError(f"Cannot locate {bun_exe} inside {asset.name}.")
+                member = matches[0]
+            binary.write_bytes(source.read(member))
+        if os.name != "nt":
+            binary.chmod(0o755)
+    version = "cross"
+    if verify_execution:
+        version = subprocess.check_output([str(binary), "--version"], text=True).strip()
+        if version_tuple(version) < version_tuple(spec["minimumVersion"]):
+            raise RuntimeError(f"Bun {version} is older than the supported {spec['minimumVersion']}.")
     return binary, version
 
 
 def native_version(root):
-    return json.loads((root / "vendor/omp/packages/natives/package.json").read_text())
+    return json.loads((root / "vendor/omp/packages/natives/package.json").read_text(encoding="utf-8"))
 
 
-def link_native():
-    # The platform addon is published per OMP release, so the newest published
-    # copy must still match the vendored source before its binary is linked in.
+def link_native(target_name):
+    target_spec = OMP_TARGETS[target_name]
+    native_pkg = target_spec["native_pkg"]
+    node_tag = target_spec["node_tag"]
     expected = native_version(PLUGIN)["version"]
-    addon = PLUGIN / "node_modules/@oh-my-pi/pi-natives-linux-x64/package.json"
-    installed = json.loads(addon.read_text())["version"]
+    addon_dir = PLUGIN / "node_modules" / native_pkg
+    addon_pkg = addon_dir / "package.json"
+    if not addon_pkg.is_file():
+        raise RuntimeError(f"The platform native addon {native_pkg} was not installed.")
+    installed = json.loads(addon_pkg.read_text(encoding="utf-8"))["version"]
     if installed != expected:
-        print(f"Warning: the published native addon is {installed} but the OMP source is "
-              f"{expected}; linking the published binaries anyway.")
-    # OMP treats its source tree as a workspace and checks the native directory first.
-    addon_dir = PLUGIN / "node_modules/@oh-my-pi/pi-natives-linux-x64"
-    # OMP 19.4.8+ publishes a single unified `pi_natives.linux-x64.node`; earlier
-    # leaves shipped baseline and modern variants. Link whichever shape exists.
-    unified = addon_dir / "pi_natives.linux-x64.node"
-    baseline = addon_dir / "pi_natives.linux-x64-baseline.node"
-    modern = addon_dir / "pi_natives.linux-x64-modern.node"
+        print(
+            f"Warning: the published native addon is {installed} but the OMP source is "
+            f"{expected}; linking the published binaries anyway."
+        )
+    unified = addon_dir / f"pi_natives.{node_tag}.node"
+    baseline = addon_dir / f"pi_natives.{node_tag}-baseline.node"
+    modern = addon_dir / f"pi_natives.{node_tag}-modern.node"
     links = []
     if unified.is_file():
-        links.append(("pi_natives.linux-x64.node", unified))
+        links.append((unified.name, unified))
     if baseline.is_file():
         links.append((baseline.name, baseline))
     if modern.is_file():
         links.append((modern.name, modern))
     if not links:
-        raise RuntimeError("The Linux native addons were not installed.")
-    # Older loaders probe the variant names first; when only the unified addon
-    # exists, satisfy those probes with it too so a mixed-version lookup cannot miss.
+        raise RuntimeError(f"The {target_name} native addons were not installed in {addon_dir}.")
     if unified.is_file() and not baseline.is_file():
         links.append((baseline.name, unified))
     if unified.is_file() and not modern.is_file():
         links.append((modern.name, unified))
+    native_dir = PLUGIN / "vendor/omp/packages/natives/native"
+    native_dir.mkdir(parents=True, exist_ok=True)
+    for existing in native_dir.glob("*.node"):
+        existing.unlink(missing_ok=True)
     for name, source in links:
-        destination = PLUGIN / "vendor/omp/packages/natives/native" / name
+        destination = native_dir / name
         destination.unlink(missing_ok=True)
-        destination.symlink_to(os.path.relpath(source, destination.parent))
+        try:
+            destination.symlink_to(os.path.relpath(source, destination.parent))
+        except OSError:
+            shutil.copy2(source, destination)
 
 
 def main():
+    host_target = detect_host_target()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", help="Use an existing OMP checkout; its HEAD is the newest source.")
     parser.add_argument("--bun", help="Use an existing Bun executable instead of the newest release.")
+    parser.add_argument("--target", choices=sorted(OMP_TARGETS), default=host_target,
+                        help="Runtime identifier to prepare (defaults to the active host).")
     parser.add_argument("--cache", type=Path, default=ROOT / "artifacts/cache")
     arguments = parser.parse_args()
-    if os.uname().sysname != "Linux" or os.uname().machine != "x86_64":
-        raise RuntimeError("This bundle target is Linux x86_64.")
+    target_name = arguments.target
+    if target_name != host_target:
+        raise RuntimeError(
+            f"Run prepare-omp.py natively on {target_name} (current host is {host_target}) "
+            "so Bun resolves and verifies the matching platform native addon."
+        )
     config = read_upstream_config()
     cache = arguments.cache.resolve()
     cache.mkdir(parents=True, exist_ok=True)
-    bun, bun_version = prepare_bun(config, cache, arguments.bun)
-    source = source_snapshot(config["upstream"], cache, arguments.source, "omp",
-                             tuple(["LICENSE", "package.json", *["packages/" + name for name in config["upstream"]["packages"]]]))
-    # The lockfile is a build artifact: it follows the newest catalog and is never committed.
-    # Merge any new catalog entries introduced by the upstream OMP workspace root.
-    upstream_pkg = json.loads((source / "package.json").read_text())
+    bun, bun_version = prepare_bun(config, target_name, cache, arguments.bun, verify_execution=True)
+    source = source_snapshot(
+        config["upstream"],
+        cache,
+        arguments.source,
+        "omp",
+        tuple(["LICENSE", "package.json", *["packages/" + name for name in config["upstream"]["packages"]]]),
+    )
+    upstream_pkg = json.loads((source / "package.json").read_text(encoding="utf-8"))
     upstream_catalog = (upstream_pkg.get("workspaces") or {}).get("catalog") or {}
     plugin_pkg_path = PLUGIN / "package.json"
-    plugin_pkg = json.loads(plugin_pkg_path.read_text())
+    plugin_pkg = json.loads(plugin_pkg_path.read_text(encoding="utf-8"))
     plugin_catalog = plugin_pkg["workspaces"]["catalog"]
     changed_catalog = False
     for k, v in upstream_catalog.items():
@@ -105,49 +143,48 @@ def main():
             changed_catalog = True
     natives_pkg_path = source / "packages/natives/package.json"
     if natives_pkg_path.is_file():
-        natives_ver = json.loads(natives_pkg_path.read_text()).get("version")
+        natives_ver = json.loads(natives_pkg_path.read_text(encoding="utf-8")).get("version")
         if natives_ver:
             for dep_bucket in ("dependencies", "optionalDependencies"):
                 deps = plugin_pkg.get(dep_bucket)
-                if isinstance(deps, dict) and "@oh-my-pi/pi-natives-linux-x64" in deps:
-                    if deps["@oh-my-pi/pi-natives-linux-x64"] != natives_ver:
-                        deps["@oh-my-pi/pi-natives-linux-x64"] = natives_ver
-                        changed_catalog = True
+                if isinstance(deps, dict):
+                    for pkg_key in list(deps):
+                        if pkg_key.startswith("@oh-my-pi/pi-natives-") and deps[pkg_key] != natives_ver:
+                            deps[pkg_key] = natives_ver
+                            changed_catalog = True
     if changed_catalog:
-        plugin_pkg_path.write_text(json.dumps(plugin_pkg, indent=2) + "\n")
+        plugin_pkg_path.write_text(json.dumps(plugin_pkg, indent=2) + "\n", encoding="utf-8")
     (PLUGIN / "bun.lock").unlink(missing_ok=True)
-    # New Bun production mode is frozen and does not write the lockfile.
-    # Omit dev dependencies while saving the actual dependency resolution.
     run([bun, "install", "--omit=dev", "--ignore-scripts", "--save-text-lockfile"], cwd=PLUGIN)
     if not (PLUGIN / "bun.lock").is_file():
         raise RuntimeError("The OMP install did not write its dependency lockfile.")
-    link_native()
-    # `src/export/html/index.ts` statically imports `viewer.generated.json`, a build
-    # artifact gitignored upstream and produced by the collab-web viewer build, which
-    # this bundle does not compile. zproxy never exports session HTML, but the import
-    # chain still parses the module when tests load coding-agent. Write the minimal
-    # manifest shape (`file`/`integrity`) so the static import resolves; the HTML
-    # export path stays unreachable in this deployment.
+    link_native(target_name)
     viewer_manifest = PLUGIN / "vendor/omp/packages/coding-agent/src/export/html/viewer.generated.json"
     if not viewer_manifest.is_file():
-        viewer_manifest.write_text(json.dumps({"file": "viewer.js", "integrity": ""}) + "\n")
-    # Legacy static bin/agy-shim has been replaced by the in-process agy-fix
-    # runtime patch (plugins/omp/agy-fix/src/main.mjs); remove any stale artifact.
+        viewer_manifest.write_text(json.dumps({"file": "viewer.js", "integrity": ""}) + "\n", encoding="utf-8")
     (PLUGIN / "bin/agy-shim").unlink(missing_ok=True)
-    # Provider plugins are pinned by exact version in plugins/package.json and install
-    # beside the OMP runtime, so the remote plugin bridge finds them without a user directory.
     run([bun, "install", "--production", "--ignore-scripts", "--omit=peer"], cwd=PLUGIN / "plugins")
     run([bun, PLUGIN / "patch-upstream.mjs", source])
     (PLUGIN / "bin").mkdir(exist_ok=True)
-    if bun != (PLUGIN / "bin/bun").resolve():
-        shutil.copy2(bun, PLUGIN / "bin/bun")
-    run([bun, "-e", 'import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry"; '
-         'import activateAgyFix from "./agy-fix/src/main.mjs"; '
-         'if (typeof ModelRegistry !== "function" || typeof activateAgyFix !== "function") '
-         'throw new Error("OMP import failed"); process.exit(0);'], cwd=PLUGIN)
+    dest_bun = PLUGIN / "bin" / OMP_TARGETS[target_name]["bun_exe"]
+    if bun.resolve() != dest_bun.resolve():
+        shutil.copy2(bun, dest_bun)
+        if os.name != "nt":
+            dest_bun.chmod(0o755)
+    run(
+        [
+            dest_bun,
+            "-e",
+            'import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry"; '
+            'import activateAgyFix from "./agy-fix/src/main.mjs"; '
+            'if (typeof ModelRegistry !== "function" || typeof activateAgyFix !== "function") '
+            'throw new Error("OMP import failed"); process.exit(0);',
+        ],
+        cwd=PLUGIN,
+    )
     commit = read_source_commit(source)
-    print(f"OMP {commit} prepared at {source}")
-    print(f"Bun {bun_version}: {bun}")
+    print(f"OMP {commit} prepared for {target_name} at {source}")
+    print(f"Bun {bun_version}: {dest_bun}")
 
 
 if __name__ == "__main__":

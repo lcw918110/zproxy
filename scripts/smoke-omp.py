@@ -38,16 +38,55 @@ def free_ports():
         return [connection.getsockname()[1] for connection in sockets]
 
 
+def _posix_ps_table():
+    table = {}
+    alive = set()
+    out = subprocess.check_output(["ps", "-axo", "pid=,ppid=,state="], text=True)
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+            cpid, ppid, state = int(parts[0]), int(parts[1]), parts[2]
+            if not state.startswith("Z"):
+                alive.add(cpid)
+                table.setdefault(ppid, set()).add(cpid)
+    return table, alive
+
+
+def is_pid_alive(pid):
+    if Path("/proc").is_dir():
+        if not Path(f"/proc/{pid}").exists():
+            return False
+        stat_path = Path(f"/proc/{pid}/stat")
+        if stat_path.is_file():
+            text = stat_path.read_text(errors="replace")
+            close = text.rfind(")")
+            if close > 0 and len(text) > close + 2 and text[close + 2] == "Z":
+                return False
+        return True
+    _, alive = _posix_ps_table()
+    return pid in alive
+
+
 def descendants(pid):
+    if Path("/proc").is_dir():
+        result = set()
+        pending = [pid]
+        while pending:
+            current = pending.pop()
+            path = Path(f"/proc/{current}/task/{current}/children")
+            if path.exists():
+                children = {int(value) for value in path.read_text().split()}
+                pending.extend(children - result)
+                result.update(children)
+        return result
+    table, _ = _posix_ps_table()
     result = set()
     pending = [pid]
     while pending:
         current = pending.pop()
-        path = Path(f"/proc/{current}/task/{current}/children")
-        if path.exists():
-            children = {int(value) for value in path.read_text().split()}
-            pending.extend(children - result)
-            result.update(children)
+        children = table.get(current, set())
+        pending.extend(children - result)
+        result.update(children)
     return result
 
 
@@ -327,10 +366,21 @@ def run(binary, omp_dir, timeout):
             process.wait(timeout=3)
             if strict:
                 raise RuntimeError("A native process did not stop after SIGTERM.")
-            return
+        else:
+            if strict:
+                require(code == 0, f"A native process exited with status {code}.")
+        wait_end = time.monotonic() + 2.0
+        while time.monotonic() < wait_end and any(is_pid_alive(pid) for pid in children):
+            time.sleep(0.05)
         if strict:
-            require(code == 0, f"A native process exited with status {code}.")
-            require(all(not Path(f"/proc/{pid}").exists() for pid in children), "An OMP child process survived shutdown.")
+            require(all(not is_pid_alive(pid) for pid in children), "An OMP child process survived shutdown.")
+        else:
+            for pid in children:
+                if is_pid_alive(pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
 
     def wait_listen(process, port):
         while True:
@@ -360,7 +410,8 @@ def run(binary, omp_dir, timeout):
             require(response.getheader(name) is None, "A private OMP header reached the caller.")
         require(provider_key not in str(response.getheaders()), "A provider credential reached the caller.")
 
-    with tempfile.TemporaryDirectory(prefix="zproxy-omp-") as temporary:
+    short_tmp = "/tmp" if sys.platform == "darwin" and Path("/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(prefix="zproxy-omp-", dir=short_tmp) as temporary:
         directory = Path(temporary)
         config = directory / "remote.json"
         models = directory / "models.yml"
@@ -386,7 +437,7 @@ def run(binary, omp_dir, timeout):
         gemini_parts = ['<invoke name="read"><parameter name="path">', '网页.txt', '</parameter></invoke>']
         fake_gw_binary = directory / "fake-zproxy-gemini-web.py"
         fake_gw_binary.write_text(f"""#!{sys.executable}
-import argparse, http.server, json, os, signal, socketserver, sys
+import argparse, http.server, json, os, signal, socketserver, sys, threading
 
 parts = {gemini_parts!r}
 expected_psid = {gemini_psid!r}
@@ -402,14 +453,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or "0")
         raw = self.rfile.read(length) if length else b"{{}}"
         body = json.loads(raw.decode("utf-8"))
-        if self.path == "/bind-session":
-            out = json.dumps({{"bound": True}}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(out)))
-            self.end_headers()
-            self.wfile.write(out)
-            return
         if self.path == "/cookies":
             out = json.dumps({{"cookies": [
                 {{"name": "__Secure-1PSID", "value": expected_psid, "domain": ".google.com", "path": "/"}},
@@ -448,6 +491,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "model": body.get("model", "gemini-4-neon"),
                 "choices": [], "usage": {{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
             }}) + "\\n\\n")
+            chunks.append("data: " + json.dumps({{
+                "id": "chatcmpl-gw-smoke",
+                "zproxy_session": {{"cid": "c_gw_smoke", "rid": "r_gw_smoke", "rcid": "rc_gw_smoke"}},
+            }}) + "\\n\\n")
             chunks.append("data: [DONE]\\n\\n")
             payload = "".join(chunks).encode("utf-8")
             self.send_response(200)
@@ -468,7 +515,7 @@ if os.path.exists(args.socket):
 srv = UnixHTTPServer(args.socket, Handler)
 os.chmod(args.socket, 0o600)
 def stop(*_):
-    srv.shutdown()
+    threading.Thread(target=srv.shutdown, daemon=True).start()
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
 sys.stdout.write("READY\\n")
@@ -495,7 +542,7 @@ finally:
         )
         subprocess.run([str(Path(omp_dir) / "bin/bun"), "-e", seed_script], cwd=str(omp_dir), check=True)
         real_gw_binary = Path(omp_dir) / "bin/zproxy-gemini-web"
-        if real_gw_binary.is_file():
+        if sys.platform == "linux" and real_gw_binary.is_file():
             ver = subprocess.check_output([str(real_gw_binary), "--version"], text=True, timeout=10).strip()
             require(ver.startswith("zproxy-gemini-web "), f"Unexpected zproxy-gemini-web --version output: {ver}")
         # Exercise the real Gemini Remote worker IPC + agent.db OAuth path through the NativeAOT tunnel.
@@ -503,16 +550,18 @@ finally:
         gr_refresh = "1//smoke-gr-refresh-secret-9876543210"
         gr_secret = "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5"
         gr_parts = ['<invoke name="read"><parameter name="path">', '远端.txt', '</parameter></invoke>']
-        gr_bind_marker = directory / "gr-bind-called.txt"
+        gr_anchor_marker = directory / "gr-session-anchor.txt"
         fake_gr_binary = directory / "fake-zproxy-gemini-remote.py"
         fake_gr_binary.write_text(f"""#!{sys.executable}
-import argparse, http.server, json, os, signal, socketserver, sys
+import argparse, http.server, json, os, signal, socketserver, sys, threading
 
 parts = {gr_parts!r}
 expected_access = {gr_access!r}
 expected_refresh = {gr_refresh!r}
 expected_secret = {gr_secret!r}
-bind_marker = {str(gr_bind_marker)!r}
+anchor_marker = {str(gr_anchor_marker)!r}
+turn_seq = 0
+turn_lock = threading.Lock()
 
 class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
@@ -521,19 +570,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *args): pass
     def do_POST(self):
+        global turn_seq
         length = int(self.headers.get("Content-Length") or "0")
         raw = self.rfile.read(length) if length else b"{{}}"
         body = json.loads(raw.decode("utf-8"))
-        if self.path == "/bind-session":
-            with open(bind_marker, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps({{"turnId": body.get("turnId"), "keys": body.get("keys")}}) + "\\n")
-            out = json.dumps({{"bound": True}}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(out)))
-            self.end_headers()
-            self.wfile.write(out)
-            return
         if self.path == "/tokens":
             out = json.dumps({{
                 "handle": body.get("handle", ""),
@@ -558,22 +598,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(err)
                 return
+            with turn_lock:
+                turn_seq += 1
+                seq = turn_seq
+            anchor = body.get("session_anchor")
+            if isinstance(anchor, dict):
+                with open(anchor_marker, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(anchor) + "\\n")
+                cid = anchor.get("cid") or f"c_gr_smoke_{{seq}}"
+            else:
+                cid = f"c_gr_smoke_{{seq}}"
+            turn_id = f"chatcmpl-gr-smoke-{{seq}}"
+            reply_parts = ["远端会话", "锚点正常"] if "gr-anchor-turn" in (body.get("prompt") or "") else parts
             chunks = []
-            for delta in parts:
+            for delta in reply_parts:
                 chunks.append("data: " + json.dumps({{
-                    "id": "chatcmpl-gr-smoke", "object": "chat.completion.chunk", "created": 1,
+                    "id": turn_id, "object": "chat.completion.chunk", "created": 1,
                     "model": body.get("model", "gemini-4-neon"),
                     "choices": [{{"index": 0, "delta": {{"content": delta}}, "finish_reason": None}}],
                 }}, ensure_ascii=False) + "\\n\\n")
             chunks.append("data: " + json.dumps({{
-                "id": "chatcmpl-gr-smoke", "object": "chat.completion.chunk", "created": 1,
+                "id": turn_id, "object": "chat.completion.chunk", "created": 1,
                 "model": body.get("model", "gemini-4-neon"),
                 "choices": [{{"index": 0, "delta": {{}}, "finish_reason": "stop"}}],
             }}) + "\\n\\n")
             chunks.append("data: " + json.dumps({{
-                "id": "chatcmpl-gr-smoke", "object": "chat.completion.chunk", "created": 1,
+                "id": turn_id, "object": "chat.completion.chunk", "created": 1,
                 "model": body.get("model", "gemini-4-neon"),
                 "choices": [], "usage": {{"prompt_tokens": 11, "completion_tokens": 6, "total_tokens": 17}},
+            }}) + "\\n\\n")
+            chunks.append("data: " + json.dumps({{
+                "id": turn_id,
+                "zproxy_session": {{"cid": cid, "rid": f"r_gr_smoke_{{seq}}", "rcid": f"rc_gr_smoke_{{seq}}"}},
             }}) + "\\n\\n")
             chunks.append("data: [DONE]\\n\\n")
             payload = "".join(chunks).encode("utf-8")
@@ -595,7 +651,7 @@ if os.path.exists(args.socket):
 srv = UnixHTTPServer(args.socket, Handler)
 os.chmod(args.socket, 0o600)
 def stop(*_):
-    srv.shutdown()
+    threading.Thread(target=srv.shutdown, daemon=True).start()
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
 sys.stdout.write("READY\\n")
@@ -621,7 +677,7 @@ finally:
         )
         subprocess.run([str(Path(omp_dir) / "bin/bun"), "-e", seed_gr_script], cwd=str(omp_dir), check=True)
         real_gr_binary = Path(omp_dir) / "bin/zproxy-gemini-remote"
-        if real_gr_binary.is_file():
+        if sys.platform == "linux" and real_gr_binary.is_file():
             ver = subprocess.check_output([str(real_gr_binary), "--version"], text=True, timeout=10).strip()
             require(ver.startswith("zproxy-gemini-remote "), f"Unexpected zproxy-gemini-remote --version output: {ver}")
         config.write_text(json.dumps({"version": 1, "authDatabase": str(directory / "auth.db"), "modelsFile": str(models),
@@ -764,7 +820,8 @@ finally:
             require(row["requestBytes"] == original_size, "The request byte count changed.")
             require(row["responseBytes"] == raw_bytes[0], "The report did not count the remote raw response bytes.")
             has_forge = ((omp_dir / "forge/site-packages/forge").is_dir()
-                         or (omp_dir / "forge/venv/bin/python").is_file())
+                         or (omp_dir / "forge/venv/bin/python").is_file()
+                         or (omp_dir / "forge/venv/Scripts/python.exe").is_file())
             require(has_forge, "Forge runtime missing; smoke test cannot accept a bundle without tools.")
             if has_forge:
                 phase = "exercising Forge retry over the real tunnel"
@@ -911,7 +968,7 @@ finally:
             require(failures.empty(), "The dialect fixture reported a failure.")
             phase = "checking Gemini Web streaming and local buffered conversion through the tunnel"
             for stream in (True, False):
-                body = json.dumps({"model": "gemini-web/gemini-4-neon", "stream": stream,
+                body = json.dumps({"model": "web-xml/gemini-4-neon", "stream": stream,
                                    "messages": dialect_history + [{"role": "user", "content":
                                        "gemini-web-stream" if stream else "gemini-web-buffered"}],
                                    "tools": [], "tool_choice": "none"}).encode()
@@ -940,7 +997,7 @@ finally:
             native_tools = [{"type": "function", "function": {"name": "read", "description": "Read a file",
                                                                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
             for stream in (True, False):
-                body = json.dumps({"model": "gemini-web/gemini-4-neon", "stream": stream,
+                body = json.dumps({"model": "web-xml/gemini-4-neon", "stream": stream,
                                    "messages": [{"role": "user", "content": "read file"}],
                                    "tools": native_tools}).encode()
                 with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(20))) as connection:
@@ -976,9 +1033,9 @@ finally:
                         tcs = choice["message"].get("tool_calls") or []
                         require(len(tcs) == 1 and tcs[0]["function"]["name"] == "read" and json.loads(tcs[0]["function"]["arguments"]) == {"path": "网页.txt"},
                                 f"Unexpected buffered native tool_calls: {tcs!r}.")
-            phase = "checking Gemini Remote streaming, XML tool decoding, bind-session, and secret isolation"
+            phase = "checking Gemini Remote streaming, XML tool decoding, inline zproxy_session continuation, and secret isolation"
             for stream in (True, False):
-                body = json.dumps({"model": "gemini-remote/gemini-4-neon", "stream": stream,
+                body = json.dumps({"model": "mac-xml/gemini-4-neon", "stream": stream,
                                    "messages": dialect_history + [{"role": "user", "content":
                                        "gemini-remote-stream" if stream else "gemini-remote-buffered"}],
                                    "tools": [], "tool_choice": "none"}).encode()
@@ -1005,7 +1062,7 @@ finally:
                         text = choice["message"]["content"]
                     require(text == "".join(gr_parts), "Gemini Remote XML or Unicode changed across the tunnel.")
             for stream in (True, False):
-                body = json.dumps({"model": "gemini-remote/gemini-4-neon", "stream": stream,
+                body = json.dumps({"model": "mac-xml/gemini-4-neon", "stream": stream,
                                    "messages": [{"role": "user", "content": "read remote file"}],
                                    "tools": native_tools}).encode()
                 with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(20))) as connection:
@@ -1042,8 +1099,34 @@ finally:
                         tcs = choice["message"].get("tool_calls") or []
                         require(len(tcs) == 1 and tcs[0]["function"]["name"] == "read" and json.loads(tcs[0]["function"]["arguments"]) == {"path": "远端.txt"},
                                 f"Unexpected buffered Gemini Remote native tool_calls: {tcs!r}.")
-            require(gr_bind_marker.is_file() and gr_bind_marker.read_text(encoding="utf-8").strip() != "",
-                    "Gemini Remote /bind-session was not called after completion.")
+            require(b"zproxy_session" not in raw_reply and b"c_gr_smoke" not in raw_reply,
+                    "Private Gemini session anchor frame leaked across the tunnel.")
+            # Verify multi-turn Prefix-Trie continuation forwards the inline zproxy_session anchor back to /chat.
+            cont_turn1 = [{"role": "user", "content": "gr-anchor-turn-1"}]
+            body1 = json.dumps({"model": "mac-xml/gemini-4-neon", "stream": False,
+                                "messages": cont_turn1, "tools": [], "tool_choice": "none"}).encode()
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(20))) as connection:
+                connection.request("POST", "/v1/chat/completions", body1, caller_headers)
+                resp1 = connection.getresponse()
+                require(resp1.status == 200, f"Gemini Remote turn-1 returned {resp1.status}.")
+                reply1 = json.loads(resp1.read(65537))
+            cont_turn2 = cont_turn1 + [
+                {"role": "assistant", "content": reply1["choices"][0]["message"]["content"]},
+                {"role": "user", "content": "gr-anchor-turn-2"},
+            ]
+            body2 = json.dumps({"model": "mac-xml/gemini-4-neon", "stream": False,
+                                "messages": cont_turn2, "tools": [], "tool_choice": "none"}).encode()
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", client_port, timeout=remaining(20))) as connection:
+                connection.request("POST", "/v1/chat/completions", body2, caller_headers)
+                resp2 = connection.getresponse()
+                require(resp2.status == 200, f"Gemini Remote turn-2 returned {resp2.status}.")
+                raw2 = resp2.read(65537)
+                require(b"zproxy_session" not in raw2 and b"c_gr_smoke" not in raw2,
+                        "Private Gemini session anchor frame leaked on continuation turn.")
+            require(gr_anchor_marker.is_file(), "Gemini Remote inline zproxy_session anchor was not reused on continuation.")
+            anchors = [json.loads(line) for line in gr_anchor_marker.read_text(encoding="utf-8").splitlines() if line.strip()]
+            require(any(str(a.get("cid", "")).startswith("c_gr_smoke_") and str(a.get("rid", "")).startswith("r_gr_smoke_") for a in anchors),
+                    f"Unexpected Gemini Remote session_anchor records: {anchors!r}.")
             phase = "stopping native processes and their OMP workers"
             stop(client, True)
             stop(server, True)
