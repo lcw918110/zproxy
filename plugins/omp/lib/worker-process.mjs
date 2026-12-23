@@ -373,7 +373,7 @@ export function createPrivateSocketProcess({
       env.ZPROXY_PARENT_STDIN = "1";
       const command = buildCommand({ socketPath: requestedEndpoint, folder, env, transport });
       attachExitHook();
-      child = Bun.spawn(command, { stdin: "pipe", stdout: "pipe", stderr: "pipe", env });
+      child = Bun.spawn(command, { stdin: "pipe", stdout: "pipe", stderr: "pipe", env, windowsHide: true });
       drains.push(relayStderr(child.stderr));
       void child.exited.then(() => {
         if (!stopping) onExit?.();

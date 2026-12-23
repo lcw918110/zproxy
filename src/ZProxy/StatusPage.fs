@@ -42,7 +42,7 @@ module StatusPage =
                 if not (isNull stream) then
                     use buffer = new MemoryStream()
                     stream.CopyTo buffer
-                    let relative = name.Substring(Prefix.Length)
+                    let relative = name.Substring(Prefix.Length).Replace('\\', '/')
                     assets["/" + relative] <-
                         { Bytes = buffer.ToArray()
                           ContentType = contentType relative

@@ -173,6 +173,7 @@ module OmpWorker =
             createPrivateDirectory folder
             let info = ProcessStartInfo(Path.GetFullPath(options.Bun))
             info.UseShellExecute <- false
+            info.CreateNoWindow <- true
             info.RedirectStandardInput <- true
             info.RedirectStandardOutput <- true
             info.RedirectStandardError <- true

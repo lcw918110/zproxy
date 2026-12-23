@@ -58,4 +58,12 @@
                       LogicalName="status/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 
+  <Target Name="NormalizeStatusResourceNames" BeforeTargets="CreateManifestResourceNames">
+    <ItemGroup>
+      <EmbeddedResource Condition="$([System.String]::Copy('%(LogicalName)').StartsWith('status/'))">
+        <LogicalName>$([System.String]::Copy('%(LogicalName)').Replace('\', '/'))</LogicalName>
+      </EmbeddedResource>
+    </ItemGroup>
+  </Target>
+
 </Project>

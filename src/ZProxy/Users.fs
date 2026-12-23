@@ -30,7 +30,10 @@ module internal PrivateFiles =
         if not (OperatingSystem.IsWindows()) then options.UnixCreateMode <- Nullable fileMode
         let stream =
             try new FileStream(path, options)
-            with :? IOException as error ->
+            with
+            | :? IOException as error ->
+                raise (IOException("The data directory is already in use or is not writable.", error))
+            | :? UnauthorizedAccessException as error ->
                 raise (IOException("The data directory is already in use or is not writable.", error))
         try
             if not (OperatingSystem.IsWindows()) then File.SetUnixFileMode(path, fileMode)
@@ -42,15 +45,18 @@ module internal PrivateFiles =
     let write (path: string) (writeJson: Utf8JsonWriter -> unit) =
         let temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp"
         try
-            let options = FileStreamOptions(Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None)
-            if not (OperatingSystem.IsWindows()) then options.UnixCreateMode <- Nullable fileMode
-            do
-                use stream = new FileStream(temporary, options)
-                use writer = new Utf8JsonWriter(stream)
-                writeJson writer
-                writer.Flush()
-                stream.Flush(true)
-            File.Move(temporary, path, true)
+            try
+                let options = FileStreamOptions(Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None)
+                if not (OperatingSystem.IsWindows()) then options.UnixCreateMode <- Nullable fileMode
+                do
+                    use stream = new FileStream(temporary, options)
+                    use writer = new Utf8JsonWriter(stream)
+                    writeJson writer
+                    writer.Flush()
+                    stream.Flush(true)
+                File.Move(temporary, path, true)
+            with :? UnauthorizedAccessException as error ->
+                raise (IOException("The private data file could not be written.", error))
         finally
             if File.Exists(temporary) then File.Delete(temporary)
 
