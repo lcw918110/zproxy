@@ -274,7 +274,7 @@ describe("Wave 4 agy-fix: ingest.mjs", () => {
 			{
 				label: "agy-shim.exe without AGY_SHIM_REAL installs managed binary in sibling bin",
 				env: { PI_AGY_PATH: "/opt/bin/AGY-SHIM.EXE" },
-				expected: `installed:${path.join(path.dirname(geminiDir), "bin")}`,
+				expected: `installed:${path.posix.join(path.posix.dirname(geminiDir), "bin")}`,
 				calls: { resolve: 0, install: 1 },
 			},
 			{

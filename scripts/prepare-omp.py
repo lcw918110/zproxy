@@ -112,6 +112,8 @@ def main():
     parser.add_argument("--bun", help="Use an existing Bun executable instead of the newest release.")
     parser.add_argument("--target", choices=sorted(OMP_TARGETS), default=host_target,
                         help="Runtime identifier to prepare (defaults to the active host).")
+    parser.add_argument("--extra-target", action="append", default=[], choices=sorted(OMP_TARGETS),
+                        help="Additional same-OS CPU target(s) whose native OMP addon should also be installed.")
     parser.add_argument("--cache", type=Path, default=ROOT / "artifacts/cache")
     arguments = parser.parse_args()
     target_name = arguments.target
@@ -120,6 +122,11 @@ def main():
             f"Run prepare-omp.py natively on {target_name} (current host is {host_target}) "
             "so Bun resolves and verifies the matching platform native addon."
         )
+    host_os = host_target.split("-", 1)[0]
+    extra_targets = sorted(set(arguments.extra_target) - {target_name})
+    for extra in extra_targets:
+        if extra.split("-", 1)[0] != host_os:
+            raise RuntimeError(f"--extra-target {extra} does not share host OS family with {host_target}.")
     config = read_upstream_config()
     cache = arguments.cache.resolve()
     cache.mkdir(parents=True, exist_ok=True)
@@ -155,10 +162,17 @@ def main():
     if changed_catalog:
         plugin_pkg_path.write_text(json.dumps(plugin_pkg, indent=2) + "\n", encoding="utf-8")
     (PLUGIN / "bun.lock").unlink(missing_ok=True)
-    run([bun, "install", "--omit=dev", "--ignore-scripts", "--save-text-lockfile"], cwd=PLUGIN)
+    install_cmd = [bun, "install", "--omit=dev", "--ignore-scripts", "--save-text-lockfile"]
+    if extra_targets:
+        install_cmd.append("--cpu=*")
+    run(install_cmd, cwd=PLUGIN)
     if not (PLUGIN / "bun.lock").is_file():
         raise RuntimeError("The OMP install did not write its dependency lockfile.")
     link_native(target_name)
+    for extra in extra_targets:
+        extra_pkg = PLUGIN / "node_modules" / OMP_TARGETS[extra]["native_pkg"] / "package.json"
+        if not extra_pkg.is_file():
+            raise RuntimeError(f"Expected extra native addon package for {extra} at {extra_pkg}.")
     viewer_manifest = PLUGIN / "vendor/omp/packages/coding-agent/src/export/html/viewer.generated.json"
     if not viewer_manifest.is_file():
         viewer_manifest.write_text(json.dumps({"file": "viewer.js", "integrity": ""}) + "\n", encoding="utf-8")

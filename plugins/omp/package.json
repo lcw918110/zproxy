@@ -83,12 +83,12 @@
     "@oh-my-pi/pi-coding-agent": "workspace:*"
   },
   "optionalDependencies": {
-    "@oh-my-pi/pi-natives-darwin-arm64": "19.8.9",
-    "@oh-my-pi/pi-natives-darwin-x64": "19.8.9",
-    "@oh-my-pi/pi-natives-linux-arm64": "19.8.9",
-    "@oh-my-pi/pi-natives-linux-x64": "19.8.9",
-    "@oh-my-pi/pi-natives-win32-arm64": "19.8.9",
-    "@oh-my-pi/pi-natives-win32-x64": "19.8.9"
+    "@oh-my-pi/pi-natives-darwin-arm64": "19.8.11",
+    "@oh-my-pi/pi-natives-darwin-x64": "19.8.11",
+    "@oh-my-pi/pi-natives-linux-arm64": "19.8.11",
+    "@oh-my-pi/pi-natives-linux-x64": "19.8.11",
+    "@oh-my-pi/pi-natives-win32-arm64": "19.8.11",
+    "@oh-my-pi/pi-natives-win32-x64": "19.8.11"
   },
   "files": [
     "contract.mjs",

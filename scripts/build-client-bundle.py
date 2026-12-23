@@ -27,6 +27,7 @@ from bundle_support import (
     latest_tag,
     read_lock,
     read_source_commit,
+    resolve,
     run,
     sha256,
 )
@@ -127,6 +128,74 @@ def resolve_windows_zstd_release(target_name: str, cache: Path) -> tuple[Path, s
     return extracted, f"github:{repository}@{tag}:{asset}"
 
 
+def build_macos_zstd_from_release(target_name: str, cache: Path) -> tuple[Path, str]:
+    repository = "facebook/zstd"
+    tag = latest_tag(repository)
+    version = tag.lstrip("v")
+    asset = f"zstd-{version}.tar.gz"
+    built = cache / "zstd" / tag / target_name / "libzstd.1.dylib"
+    if built.is_file() and matches_target_binary_abi(built, target_name):
+        return built, f"github-source:{repository}@{tag}:{asset}"
+    url = f"https://github.com/{repository}/releases/download/{tag}/{asset}"
+    expected = latest_sha256(repository, tag, asset)
+    archive = download_file(url, cache / "zstd" / asset, expected)
+    arch = "arm64" if target_name.endswith("-arm64") else "x86_64"
+    cpus = os.cpu_count() or 4
+    with tempfile.TemporaryDirectory(prefix="zproxy-zstd-src-") as temporary:
+        with tarfile.open(archive, "r:gz") as tf:
+            tf.extractall(temporary, filter="data")
+        extracted_dirs = [p for p in Path(temporary).iterdir() if p.is_dir() and (p / "lib/Makefile").is_file()]
+        if not extracted_dirs:
+            raise RuntimeError(f"Official {asset} did not contain lib/Makefile.")
+        src_dir = extracted_dirs[0]
+        make_cmd = [
+            "make",
+            "-C",
+            str(src_dir / "lib"),
+            f"-j{cpus}",
+            "libzstd-release",
+            "CC=clang",
+            f"MOREFLAGS=-arch {arch} -mmacosx-version-min=12.0",
+        ]
+        if arch != "x86_64":
+            make_cmd.append("ZSTD_NO_ASM=1")
+        run(make_cmd)
+        candidate = (src_dir / "lib/libzstd.1.dylib").resolve(strict=True)
+        built.parent.mkdir(parents=True, exist_ok=True)
+        copy_file(candidate, built, executable=True)
+    assert_target_binary_abi(built, target_name, "Compiled libzstd.1.dylib")
+    return built, f"github-source:{repository}@{tag}:{asset}"
+
+
+def resolve_target_bun(lock: dict, target_name: str, cache: Path) -> tuple[Path, str]:
+    target_spec = OMP_TARGETS[target_name]
+    bun_exe = target_spec["bun_exe"]
+    local_bun = PLUGIN / "bin" / bun_exe
+    if target_name == detect_host_target() and local_bun.is_file() and matches_target_binary_abi(local_bun, target_name):
+        return local_bun, output([local_bun, "--version"]).strip()
+    spec = dict(lock["bun"], asset=target_spec["bun_asset"])
+    resolved = resolve(spec)
+    asset = Path(spec["asset"])
+    tag_leaf = Path(resolved["tag"]).name
+    bun_version = tag_leaf[len("bun-v"):] if tag_leaf.startswith("bun-v") else tag_leaf.lstrip("v")
+    archive = download_file(resolved["url"], cache / "bun" / asset.name, resolved["sha256"])
+    binary = cache / "bun" / tag_leaf / target_name / bun_exe
+    if not (binary.is_file() and matches_target_binary_abi(binary, target_name)):
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(archive) as source:
+            member = f"{asset.stem}/{bun_exe}"
+            if member not in source.namelist():
+                matches = [name for name in source.namelist() if Path(name).name == bun_exe]
+                if len(matches) != 1:
+                    raise RuntimeError(f"Cannot locate {bun_exe} inside {asset.name}.")
+                member = matches[0]
+            binary.write_bytes(source.read(member))
+        if os.name != "nt":
+            binary.chmod(0o755)
+    assert_target_binary_abi(binary, target_name, "Downloaded Bun executable")
+    return binary, bun_version
+
+
 def locate_zstd_library(target_name: str, cache: Path, supplied: Path | None, extra_dirs: tuple[Path, ...] = ()) -> tuple[Path, str]:
     spec = OMP_TARGETS[target_name]
     names = spec["zstd_names"]
@@ -209,6 +278,8 @@ def locate_zstd_library(target_name: str, cache: Path, supplied: Path | None, ex
 
     if target_name in ("win-x64", "win-arm64"):
         return resolve_windows_zstd_release(target_name, cache)
+    if target_name in ("osx-arm64", "osx-x64") and host_target.startswith("osx-"):
+        return build_macos_zstd_from_release(target_name, cache)
 
     raise RuntimeError(
         f"Cannot locate native zstd library ({', '.join(names)}) for {target_name}. "
@@ -310,7 +381,7 @@ def check_links(root: Path) -> None:
                     raise RuntimeError(f"A bundle link points outside the bundle root: {path} -> {target}")
 
 
-def copy_client_omp(destination: Path, target_name: str, materialize_links: bool) -> list[Path]:
+def copy_client_omp(destination: Path, target_name: str, materialize_links: bool, lock: dict, cache: Path) -> tuple[list[Path], str]:
     target_spec = OMP_TARGETS[target_name]
     native_pkg = target_spec["native_pkg"]
     bun_exe = target_spec["bun_exe"]
@@ -357,9 +428,7 @@ def copy_client_omp(destination: Path, target_name: str, materialize_links: bool
             f"Missing target native addon in {addon_dir}; run scripts/prepare-omp.py on {target_name} first."
         )
 
-    bun_source = PLUGIN / "bin" / bun_exe
-    if not bun_source.is_file():
-        raise RuntimeError(f"Missing {bun_source}; run scripts/prepare-omp.py first.")
+    bun_source, bun_version = resolve_target_bun(lock, target_name, cache)
     copy_file(bun_source, destination / "bin" / bun_exe, executable=True)
 
     if materialize_links:
@@ -373,7 +442,7 @@ def copy_client_omp(destination: Path, target_name: str, materialize_links: bool
             primary = addons[0]
             rel = os.path.relpath(primary, native_dir)
             (native_dir / primary.name).symlink_to(rel)
-    return addons
+    return addons, bun_version
 
 
 def copy_client_notices(lock: dict, cache: Path, bundle_root: Path, dotnet_root: Path | None) -> None:
@@ -540,6 +609,8 @@ def main() -> None:
 
         bundled_core = bundle_root / core_exe_name
         copy_file(binary, bundled_core, executable=True)
+        if target_name.startswith("osx-") and host_target.startswith("osx-"):
+            run(["codesign", "--force", "--sign", "-", bundled_core], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         bundled_zstd = bundle_root / "lib" / canonical_zstd_name
         copy_file(zstd_source, bundled_zstd, executable=True)
@@ -547,7 +618,7 @@ def main() -> None:
             normalize_macos_dylib(bundled_zstd)
 
         bundled_omp = bundle_root / "omp"
-        addons = copy_client_omp(bundled_omp, target_name, materialize_links=materialize_links)
+        addons, bun_version = copy_client_omp(bundled_omp, target_name, materialize_links=materialize_links, lock=lock, cache=cache)
         bundled_bun = bundled_omp / "bin" / bun_exe_name
 
         for artifact_label, artifact_path in [
@@ -564,11 +635,6 @@ def main() -> None:
         copy_client_notices(lock, cache, bundle_root, dotnet_root.resolve() if dotnet_root else None)
 
         forge_manifest = json.loads((PLUGIN / "forge/manifest.json").read_text(encoding="utf-8"))
-        bun_version = (
-            output([bundled_bun, "--version"]).strip()
-            if target_name == host_target
-            else "cross"
-        )
         try:
             git_commit = output(["git", "rev-parse", "HEAD"], cwd=ROOT).strip()
         except Exception:

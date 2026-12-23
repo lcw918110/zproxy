@@ -117,7 +117,7 @@ jobs:
           retention-days: 14
 
   client-macos:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
@@ -138,7 +138,7 @@ jobs:
       - name: Prepare the newest OMP runtime
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/prepare-omp.py
+        run: python3 scripts/prepare-omp.py --extra-target osx-arm64
 
       - name: Prepare the Forge test runtime
         run: python3 scripts/prepare-forge.py
@@ -153,21 +153,44 @@ jobs:
       - name: Run all tests
         run: dotnet test zproxy.slnx --configuration Release --no-restore
 
-      - name: Publish macOS NativeAOT binary
+      - name: Publish macOS x64 NativeAOT binary
+        run: >-
+          dotnet publish src/ZProxy/ZProxy.fsproj --configuration Release
+          --runtime osx-x64 --self-contained true -p:PublishAot=true
+          --output artifacts/osx-x64
+
+      - name: Build self-contained macOS x64 OMP client bundle
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/build-client-bundle.py --target osx-x64 --binary artifacts/osx-x64/ZProxy
+
+      - name: Run hermetic macOS x64 OMP client bundle smoke test
+        run: python3 scripts/smoke-client-bundle.py --bundle artifacts/zproxy-omp-client-osx-x64.tar.gz
+
+      - name: Publish macOS arm64 NativeAOT binary
         run: >-
           dotnet publish src/ZProxy/ZProxy.fsproj --configuration Release
           --runtime osx-arm64 --self-contained true -p:PublishAot=true
           --output artifacts/osx-arm64
 
-      - name: Build self-contained macOS OMP client bundle
+      - name: Build self-contained macOS arm64 OMP client bundle
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/build-client-bundle.py --target osx-arm64 --binary artifacts/osx-arm64/ZProxy
 
-      - name: Run hermetic macOS OMP client bundle smoke test
-        run: python3 scripts/smoke-client-bundle.py --bundle artifacts/zproxy-omp-client-osx-arm64.tar.gz
+      - name: Save macOS x64 OMP client bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: zproxy-omp-client-osx-x64
+          path: |
+            artifacts/zproxy-omp-client-osx-x64.tar.gz
+            artifacts/zproxy-omp-client-osx-x64.tar.gz.sha256
+            artifacts/zproxy-omp-client-osx-x64.bundle.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
 
-      - name: Save macOS OMP client bundle
+      - name: Save macOS arm64 OMP client bundle
         uses: actions/upload-artifact@v7
         with:
           name: zproxy-omp-client-osx-arm64
