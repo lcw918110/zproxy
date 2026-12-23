@@ -95,6 +95,6 @@ providers:
 
 原请求最多 64 MiB，由本地 F# 保存到私有临时文件；关闭响应或取消请求会清理。OMP 本地解析不额外限制并发，沿用隧道协商的并发流上限与流控；每个原始响应最多 128 MiB，累计解码内容限 16 MiB，选配 reasoning 排序另有 16 MiB 上限。事件对象和最终 message 仍需要内存；这些限制不等于常数内存，也不代表已经测得某个固定的内存下降比例。
 
-验证包括五类官方响应解析器的实际 wire fixture、reasoning 与工具参数、原 ID 恢复、Google signature、usage、错误与截断、取消、字节上限、严格 recipe、Copilot 跨协议工具历史、Kiro 官方存储调用、真实插件导入及初始化超时清理。私有 Unix HTTP 测试要求请求体尚未 EOF 时已经收到响应；`smoke-omp.py` 则用本地假上游启动真实 NativeAOT server/client 与两个 Bun worker，检查转换后的内容提前到达、并发请求、远端认证头、公开昵称统计、原始字节统计和子进程退出。
+验证包括五类官方响应解析器的实际 wire fixture、reasoning 与工具参数、原 ID 恢复、Google signature、usage、错误与截断、取消、字节上限、严格 recipe、Copilot 跨协议工具历史、Kiro 官方存储调用、真实插件导入及初始化超时清理。私有全双工 IPC HTTP 测试（POSIX Unix 域套接字与 Windows 能力令牌回环 TCP）要求请求体尚未 EOF 时已经收到响应；`smoke-omp.py` 则用本地假上游启动真实 NativeAOT server/client 与两个 Bun worker，检查转换后的内容提前到达、并发请求、远端认证头、公开昵称统计、原始字节统计和子进程退出。
 
-这些测试只访问自建内存或 loopback fixture。没有用真实 provider 账号验证所有模型。受限开发执行器不允许监听 Unix socket 时，应将该项标记为 CI 待验证，而不是跳过 CI 或声称已经实测通过。发布门禁还在解包后的 AppImage 上运行同一完整烟测。[解析测试](../plugins/omp/local.test.mjs)、[远端兼容测试](../plugins/omp/remote-features.test.mjs)、[完整烟测](../scripts/smoke-omp.py)
+这些测试只访问自建内存或 loopback fixture。没有用真实 provider 账号验证所有模型。受限开发执行器不允许监听本地套接字时，应将该项标记为 CI 待验证，而不是跳过 CI 或声称已经实测通过。CI 发布门禁还在解包后的 Linux AppImage（`smoke-appimage.py`）以及隔离解包后的 macOS / Windows 自包含客户端归档（`smoke-client-bundle.py`）上运行完整端到端烟测。[解析测试](../plugins/omp/local.test.mjs)、[远端兼容测试](../plugins/omp/remote-features.test.mjs)、[完整烟测](../scripts/smoke-omp.py)、[客户端归档烟测](../scripts/smoke-client-bundle.py)

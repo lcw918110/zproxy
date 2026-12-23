@@ -13,7 +13,8 @@ refresh, routing, retry decisions, and shared health belong to the remote
 gateway or a remote adapter. Never copy account state into the local decoder.
 
 The local-to-remote transport uses one HTTP/1.1 connection, one long chunked
-POST to `/tunnel`, and one long chunked 200 response. Both bodies flow at once.
+POST to `/tunnel`, and one long chunked 200 response (over plain `http://` TCP or
+`https://` outer TLS pinned to `http/1.1` ALPN). Both bodies flow at once.
 Do not add HTTP Upgrade, WebSocket, a second transport connection, or the old
 client-selected origin routes. The current wire version is v5, with exact release matching; do not keep a
 parallel legacy protocol or shared-password transport.
@@ -128,9 +129,15 @@ python3 scripts/build-appimage.py --binary artifacts/linux-x64/ZProxy
 python3 scripts/smoke-appimage.py --image artifacts/zproxy-omp-linux-x64.AppImage
 ```
 
-Linux needs `libzstd.so.1`; NativeAOT builds also need the native toolchain.
-CI runs the full test suite and publishes Linux NativeAOT and optional OMP
-AppImage artifacts. Do not skip the Unix duplex or extracted AppImage tests.
+The core resolves native Zstd dynamically (`libzstd.so.1` on Linux,
+`libzstd.1.dylib` on macOS, `libzstd.dll` on Windows, preferring `./lib/` or `./`
+next to the executable); NativeAOT builds also need the platform native toolchain.
+CI runs the full F#, Bun, and Python Forge test suites across Linux, macOS, and
+Windows, publishes Linux NativeAOT + OMP AppImage artifacts (`build-appimage.py` /
+`smoke-appimage.py`), and publishes macOS (`osx-arm64`, `osx-x64`) and Windows
+(`win-x64`) self-contained OMP client bundles (`build-client-bundle.py` /
+`smoke-client-bundle.py`). Do not skip the private IPC duplex, extracted AppImage,
+or hermetic client-bundle smoke tests.
 
 Keep tests for actual behavior: overlapping HTTP request and response bodies,
 fragmented framing, authentication, bounded decompression, credit, cancellation,

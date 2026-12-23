@@ -236,11 +236,11 @@ handler 的调用者持有输入请求，并负责在最终响应使用完后释
 
 ### OMP 私有进程接口
 
-每个 F# 角色拥有一个 Bun 子进程和一个 0700 临时目录，IPC 使用其中的 Unix socket。子进程先输出 `READY`，F# 随后启动服务；子进程异常退出会取消服务。关停先发送 `/shutdown`，超时后结束进程树并清理临时文件。IPC 也是 HTTP/1.1 chunked，上传与下载由独立任务同时进行，不经过可能等待上传完成的 HttpClient。
+每个 F# 角色拥有一个 Bun 子进程和一个私有临时目录：POSIX 平台使用短前缀 `0700` 临时目录中的 `0600` Unix 域套接字（防止 macOS 长 `$TMPDIR` 触发 104 字节 `sun_path` 上限）；Windows 客户端使用绑定在 `127.0.0.1:0` 随机端口上的回环 TCP 监听器，每次启动生成独立的 32 字节（256 位）密码学随机能力令牌，双方在所有私有 HTTP 请求（含 `/decode` 与 `/shutdown`）上以常量时间校验 `X-Zproxy-Ipc-Token` 头，并通过保持打开的匿名 `stdin` 管道 EOF 监控父进程存活（父进程异常终止时子进程立即退出），且子进程以无控制台窗口（`CreateNoWindow` / `windowsHide`）方式派生。子进程先输出 `READY`，F# 随后启动服务；子进程异常退出会取消服务。关停先发送 `/shutdown`，超时后结束进程树并清理临时文件。IPC 也是 HTTP/1.1 chunked，上传与下载由独立任务同时进行，不经过可能等待上传完成的 HttpClient。
 
 远端私有请求中，F# 生成内部用户 ID 和 base64url 编码的昵称。OMP 原始响应解码器为 `omp-response` v2；配方不传 `contextWindow` 或 `maxTokens`，上游请求仍由服务端按真实模型容量构造。成功原始响应使用私有 `X-Zproxy-Decode: 1` 标记，正文为 `uint32(metadataBytes)`、最多 16 KiB 元数据 JSON、原始上游字节。F# 在计量正文前取走前缀；前缀不会计入上游 responseBytes。其余响应为 identity 模式。
 
-本地 `/decode` 请求为 `uint32(envelopeBytes)`、最多 64 KiB envelope JSON、原应用请求正文、原始上游正文。envelope 明确给出 requestBytes、原入口路径、元数据、状态和安全响应头。原应用请求在上传时写入受限的 0600 临时文件，最大 64 MiB；F# 不再保留完整内存副本。文件随最终响应释放而删除。Bun 本地解析器需要构建受限的原请求上下文，并流式读取后续原始响应；不用等待原始响应 EOF 才返回 SSE。
+本地 `/decode` 请求为 `uint32(envelopeBytes)`、最多 64 KiB envelope JSON、原应用请求正文、原始上游正文。envelope 明确给出 requestBytes、原入口路径、元数据、状态和安全响应头。原应用请求在上传时写入关闭即删除（`DeleteOnClose`）的私有临时文件（POSIX 权限为 `0600`；Windows 仅允许读/删共享句柄），最大 64 MiB；F# 不再保留完整内存副本。文件随最终响应释放而删除。Bun 本地解析器需要构建受限的原请求上下文，并流式读取后续原始响应；不用等待原始响应 EOF 才返回 SSE。当本地解码触发 Python Forge 工具调用修复时，`OmpForge` 按 worker 懒启动共享回调宿主（POSIX 为 `0600` Unix 域套接字；Windows 为独立 256 位 `X-Zproxy-Ipc-Token` 鉴权的 `127.0.0.1:0` 回环连接，并以单次请求随机 correlation 路径隔离回调能力），Python `forge-bridge/worker.py` 经该私有回调将修复请求送回本地 worker，不暴露任何外部监听端口或上游凭据。
 
 本地子进程继承的环境经过白名单筛选，独立的 OMP 目录位于临时目录中。解码 fetch 是只能消费传入 Response 一次的函数；禁止发起真正网络请求、刷新账户或重试。远端配置和凭据文件没有传入本地进程。
 
@@ -288,4 +288,4 @@ requestBytes 统计远端实际读取的请求正文，responseBytes 统计远�
 
 这一实现控制隧道的两端。缓冲请求体的反向代理、把最终响应解释为停止上传的 HTTP 客户端，以及限制长请求的中间设备，都可能破坏预期的同时读写。应使用项目的实际双工测试验证部署链路，不能仅凭 HTTP/1.1 外观判断 QoS 是否放行。
 
-每位用户有独立认证密钥和连接配额，每条隧道有独立会话密钥、压缩历史与流预算。固定网关限制了目标 authority，当前没有按用户划分的模型授权、token 配额或计费系统，也没有持久重放表。NativeAOT 发布不改变这些协议边界，也不消除对运行系统 `libzstd.so.1` 的依赖。
+每位用户有独立认证密钥和连接配额，每条隧道有独立会话密钥、压缩历史与流预算。固定网关限制了目标 authority，当前没有按用户划分的模型授权、token 配额或计费系统，也没有持久重放表。NativeAOT 发布不改变这些协议边界，也不把平台 Zstd 共享库（Linux 为 `libzstd.so.1`，macOS 为 `libzstd.1.dylib`，Windows 为 `libzstd.dll`；自包含客户端归档在 `./lib/` 中随包提供并优先加载）静态并入核心可执行文件。

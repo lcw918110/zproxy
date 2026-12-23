@@ -16,7 +16,7 @@ zproxy 把 OpenAI completions 请求和响应压缩、加密，通过一条 HTTP
 
 应用使用 `http://127.0.0.1:18080/v1` 作为 base URL。本地只接受 `POST /v1/chat/completions` 和 `POST /v1/completions`，不接受查询参数、其他方法或其他路径；例如 `/v1/models` 不在本次接口范围内。
 
-client 与 server 之间是一个 `POST /tunnel` 和一个长时间保持的 `200` 响应，两边的 chunked body 同时流动。多个逻辑请求用流编号共享这一 HTTP 交换。没有 WebSocket、HTTP Upgrade、CONNECT 或 HTTPS 证书拦截。外层使用 HTTP，正文中的请求帧和响应帧经过 Zstd 压缩与 ChaCha20-Poly1305 加密。
+client 与 server 之间是一个 `POST /tunnel` 和一个长时间保持的 `200` 响应，两边的 chunked body 同时流动。多个逻辑请求用流编号共享这一 HTTP 交换。没有 WebSocket、HTTP Upgrade、CONNECT 或 HTTPS 证书拦截。外层使用 HTTP/1.1（明文 TCP，或经 ALPN 固定为 `http/1.1` 的外层 TLS），正文中的请求帧和响应帧经过 Zstd 压缩与 ChaCha20-Poly1305 加密。
 
 每个方向保留自己的 Zstd 历史，直到隧道关闭。本体不解析 `model`、`messages` 或 SSE 事件中的模型语义。默认 `--gateway` 模式把请求发给已有的 OpenAI 兼容网关，共享一个 HTTP 连接池；允许 HTTP/3，并按平台、目标服务和协商结果回落到 HTTP/2 或 HTTP/1.1。
 
@@ -27,7 +27,7 @@ client 与 server 之间是一个 `POST /tunnel` 和一个长时间保持的 `20
 | 本体直通，默认方式 | `--gateway URL` | 不加 `--omp` | 网关必须已经提供 OpenAI completions；本体传输原字节 |
 | 可选 OMP 重插件 | `--omp --omp-config FILE` | `--omp` | 支持的上游 SSE 在本机由官方 OMP 解析；特殊传输保留官方远端处理 |
 
-重插件使用**独立 Bun 进程**，通过权限受限的 Unix socket 与 F# 通信。它不嵌入 JS 引擎，也不依赖 `libbun`。本机 worker 没有远端账户库、认证参数或真实上游 URL；它只接收原请求、原始响应和固定字段的解析说明。未启用插件时不启动 Bun 或 OMP。逐项 shim 去留与特殊传输范围见 [OMP_PARITY.md](docs/OMP_PARITY.md)。
+重插件使用**独立 Bun 进程**与 F# 通信（POSIX 平台为权限受限的私有 Unix 域套接字；Windows 客户端为 256 位随机能力令牌鉴权的 `127.0.0.1` 回环连接，并以标准输入 EOF 监控父进程退出）。它不嵌入 JS 引擎，也不依赖 `libbun`。本机 worker 没有远端账户库、认证参数或真实上游 URL；它只接收原请求、原始响应和固定字段的解析说明。未启用插件时不启动 Bun 或 OMP。逐项 shim 去留与特殊传输范围见 [OMP_PARITY.md](docs/OMP_PARITY.md)。
 
 ## 构建
 
@@ -81,14 +81,19 @@ chmod +x zproxy-omp-linux-x64.AppImage
 在对应平台上准备 OMP 与 Forge 后，可使用 [build-client-bundle.py](scripts/build-client-bundle.py) 打包自包含客户端归档（macOS 生成 `.tar.gz`，Windows 生成零符号链接的 `.zip`），并用 [smoke-client-bundle.py](scripts/smoke-client-bundle.py) 在隔离环境中验证：
 
 ```sh
-# macOS (Apple Silicon: osx-arm64)
+# macOS（同时准备 Apple Silicon osx-arm64 与 Intel osx-x64；仅打包本机架构时可省略 --extra-target）
 brew install zstd
-python3 scripts/prepare-omp.py
+python3 scripts/prepare-omp.py --extra-target osx-arm64 --extra-target osx-x64
 python3 scripts/prepare-forge.py
 dotnet publish src/ZProxy/ZProxy.fsproj --configuration Release \
   --runtime osx-arm64 --self-contained true -p:PublishAot=true --output artifacts/osx-arm64
 python3 scripts/build-client-bundle.py --target osx-arm64 --binary artifacts/osx-arm64/ZProxy
 python3 scripts/smoke-client-bundle.py --bundle artifacts/zproxy-omp-client-osx-arm64.tar.gz
+
+# 可选：在同一台 macOS 主机上交叉打包另一架构（如在 Apple Silicon 上打包 osx-x64）
+dotnet publish src/ZProxy/ZProxy.fsproj --configuration Release \
+  --runtime osx-x64 --self-contained true -p:PublishAot=true --output artifacts/osx-x64
+python3 scripts/build-client-bundle.py --target osx-x64 --binary artifacts/osx-x64/ZProxy
 
 # Windows (x64: win-x64，在 Git Bash 或 PowerShell 中运行 Python 3.12+)
 python scripts/prepare-omp.py
@@ -99,7 +104,29 @@ python scripts/build-client-bundle.py --target win-x64 --binary artifacts/win-x6
 python scripts/smoke-client-bundle.py --bundle artifacts/zproxy-omp-client-win-x64.zip
 ```
 
-客户端归档自带 NativeAOT 核心、`lib/` 下的对应架构 `libzstd`、`omp/` 下的独立 Bun、对应平台的 `@oh-my-pi/pi-natives-*` 原生插件、`agy-fix` 与纯 Python `forge/site-packages`。运行时自动按可执行文件相对路径发现 `./omp` 与 `./omp/bin/bun(.exe)`，无需安装 .NET 或主机 Bun；仅在触发 Forge 工具调用修复时，由宿主提供 Python 3.12+（支持 `py -3` 启动器或 `PATH` / 标准安装路径中的 `python3` / `python`）。POSIX 平台通过 `0700`/`0600` 私有 Unix 域套接字完成进程间通信；Windows 平台通过 256 位随机能力令牌（`X-Zproxy-Ipc-Token`）保护的 `127.0.0.1` 回环连接通信，并通过标准输入 EOF 监控父进程退出以避免残留子进程。
+客户端归档自带 NativeAOT 核心、`lib/` 下的对应架构 `libzstd`（macOS 同架构构建直接归一化宿主 `libzstd` 的 Mach-O 加载路径并审计零 `/opt/homebrew` 或 `/usr/local` 外部引用，跨架构构建自动拉取官方 `facebook/zstd` 发行源码交叉编译对应架构 `libzstd.1.dylib`；Windows 自动拉取官方 `facebook/zstd` 预编译 `libzstd.dll` 并校验 PE 架构头）、`omp/` 下的独立 Bun、单目标平台的 `@oh-my-pi/pi-natives-*` 原生插件、`agy-fix` 与纯 Python `forge/site-packages`。Windows `.zip` 打包会将 `omp/` 内所有工作区符号链接与 NTFS 目录联接（含带盘符的包内绝对链接）全部实体化为真实文件，并硬拦截任何指向包外的链接。
+
+运行时自动按可执行文件相对路径发现 `./lib`、`./omp` 与 `./omp/bin/bun(.exe)`，无需安装 .NET 或主机 Bun；仅在触发 Forge 工具调用修复时，由宿主提供 Python 3.12+（自动按 `ZPROXY_PYTHON`、Windows `py -3` 启动器、`PATH` 及 macOS/Windows 标准安装目录探测）。POSIX 平台通过短私有目录中的 `0700`/`0600` Unix 域套接字完成进程间通信；Windows 平台通过 256 位随机能力令牌（`X-Zproxy-Ipc-Token`）保护的 `127.0.0.1` 回环连接通信，通过标准输入 EOF 监控父进程退出以避免残留子进程，并以无控制台窗口（`CreateNoWindow` / `windowsHide`）方式派生子进程，适合后台常驻。
+
+从浏览器直接下载未做商业公证签名的归档包到新机器时，首次解压运行前可先解除系统下载隔离标记：
+
+```sh
+# macOS 解压并移除浏览器 quarantine 扩展属性后直接启动
+tar -xzf zproxy-omp-client-osx-arm64.tar.gz
+xattr -dr com.apple.quarantine zproxy-omp-client-osx-arm64
+./zproxy-omp-client-osx-arm64/ZProxy client \
+  --listen 127.0.0.1:18080 --server http://relay.example:8080 \
+  --uuid-file ~/.config/zproxy/uuid --omp
+```
+
+```powershell
+# Windows PowerShell 解除下载标记并解压启动
+Unblock-File .\zproxy-omp-client-win-x64.zip
+Expand-Archive .\zproxy-omp-client-win-x64.zip -DestinationPath .
+.\zproxy-omp-client-win-x64\ZProxy.exe client `
+  --listen 127.0.0.1:18080 --server http://relay.example:8080 `
+  --uuid-file "$HOME\.config\zproxy\uuid" --omp
+```
 
 ## 启动与生成用户
 
@@ -219,6 +246,8 @@ AppImage 已自带目录和 Bun 路径，可以省略 `--omp-dir`：
 ./zproxy-omp-linux-x64.AppImage client \
   --listen 127.0.0.1:18080 --server http://relay.example:8080 --omp
 ```
+
+解压后的 macOS 与 Windows 自包含客户端包同样自带相对路径的 `omp/` 与 `omp/bin/bun(.exe)`，直接加 `--omp` 即可省略 `--omp-dir` 和 `--bun`。
 
 server 与 client 命令分别在远端和本机执行，且沿用前文各自的密码/UUID 环境变量。server 的 `--omp` 与 `--gateway`、`--gateway-token-env` 互斥。进程随本体启动，退出时一起清理；worker 意外退出会结束对应服务，使故障可见。
 
@@ -346,7 +375,7 @@ OMP 的 `/v1/completions` 是 text prompt 到 chat 的兼容入口：只接受�
 | `--gateway-token-env NAME` | server | 不设置 | 远端网关 bearer token 环境变量 |
 | `--omp` | 两者 | 关闭 | 启动可选 OMP worker；server 使用时要求 client 也开启 |
 | `--omp-dir PATH` | 两者 | `ZPROXY_OMP_DIR`，否则可执行文件旁的 `omp` | 含 worker、OMP 源码和依赖的目录；要求 `--omp` |
-| `--bun PATH` | 两者 | `ZPROXY_BUN`，否则插件目录的 `bin/bun` | 独立 Bun 可执行文件；要求 `--omp` |
+| `--bun PATH` | 两者 | `ZPROXY_BUN`，否则插件目录的 `bin/bun`（Windows 为 `bin/bun.exe`） | 独立 Bun 可执行文件；要求 `--omp` |
 | `--omp-config PATH` | server | OMP 模式必填 | 远端私有配置；client 不读取 |
 | `--omp-reasoning-order` | client | 关闭 | 有界缓冲可见输出，使 reasoning 在前；要求 `--omp` |
 | `--data-dir PATH` | server | `data` | 私有用户与统计目录 |
@@ -355,7 +384,7 @@ OMP 的 `/v1/completions` 是 text prompt 到 chat 的兼容入口：只接受�
 | `--max-user-tunnels` | server | `min(2, max-tunnels)` | `1..max-tunnels`；每位已认证用户的同时隧道上限 |
 | `--handshake-timeout-seconds` | server | `15` | 已接受连接完成握手的期限 |
 
-两个超时参数接受大于 0、至多 3600 的秒数，可以为小数。未知、重复、缺值和角色不符的参数都会报错。秘密值通过环境变量读取，命令行只接收变量名。`--help` 显示用法，Ctrl-C 和 SIGTERM 触发退出清理。多个用户共享网关连接池，但会话密钥、压缩历史、流额度和连接配额分别管理。
+两个超时参数接受大于 0、至多 3600 的秒数，可以为小数。未知、重复、缺值和角色不符的参数都会报错。秘密值通过环境变量或客户端私有文件（`--uuid-file`，至多 256 字节）读取，命令行只接收变量名或文件路径，永不直接接收秘密明文。`--help` 显示用法，Ctrl-C（及 POSIX SIGTERM）触发退出清理。多个用户共享网关连接池，但会话密钥、压缩历史、流额度和连接配额分别管理。
 
 ## HTTP 行为与失败处理
 
@@ -388,7 +417,7 @@ handler 的调用者持有输入请求，并在最终响应使用完后释放它
 
 `dotnet test zproxy.slnx --configuration Release` 覆盖用户凭据、持久化、管理权限和报告隔离，以及 HTTP 分段、帧、加密、压缩历史、双工、额度、并发、取消、断线不重放、插件短路、recipe 校验和解码器行为。`plugins/omp` 下的 Bun 测试直接使用固定版本官方模块、原路由组件和自有假上游，检查响应交接、格式转换、凭据边界及补丁漂移。
 
-[CI](.github/workflows/ci.yml) 的发布门槛覆盖 Linux（`ubuntu-24.04`）、macOS（`macos-latest`，`osx-arm64`）与 Windows（`windows-latest`，`win-x64`）：在三个平台上分别准备对应架构的 OMP 与 Forge、运行全部 F#、Bun 与 Python Forge 测试、发布对应平台的 NativeAOT 可执行文件；Linux 运行 [smoke-native.py](scripts/smoke-native.py)、[smoke-omp.py](scripts/smoke-omp.py) 并构建及解包验证真实 AppImage（[smoke-appimage.py](scripts/smoke-appimage.py)）；macOS 与 Windows 通过 [build-client-bundle.py](scripts/build-client-bundle.py) 构建自包含客户端包，并通过 [smoke-client-bundle.py](scripts/smoke-client-bundle.py) 在清理后的隔离环境中验证随包 `libzstd`、OMP + Bun 自动发现、`--uuid-file`、SSE 流式解码与 Python Forge 工具调用回环。所有上游流量均使用测试自建的 loopback fixture，不使用真实账户。只有这些步骤全部通过才上传对应平台产物。
+[CI](.github/workflows/ci.yml) 的发布门槛覆盖 Linux（`ubuntu-24.04`，`linux-x64`）、macOS（`macos-latest`，同时构建并校验 `osx-arm64` 与 `osx-x64` 双架构客户端包）与 Windows（`windows-latest`，`win-x64`）：在三个平台上分别准备对应架构的 OMP 与 Forge、运行全部 F#、Bun 与 Python Forge 测试、发布对应平台的 NativeAOT 可执行文件；Linux 运行 [smoke-native.py](scripts/smoke-native.py)、[smoke-omp.py](scripts/smoke-omp.py) 并构建及解包验证真实 AppImage（[smoke-appimage.py](scripts/smoke-appimage.py)）；macOS 与 Windows 通过 [build-client-bundle.py](scripts/build-client-bundle.py) 构建自包含客户端包（含 Mach-O / PE ABI 与动态依赖审计、Windows 零符号链接校验），并通过 [smoke-client-bundle.py](scripts/smoke-client-bundle.py) 在清理后的隔离环境中验证随包 `libzstd`、OMP + Bun 自动发现、`--uuid-file` BOM/CRLF 兼容、SSE 流式解码与 Python Forge 工具调用回环。所有上游流量均使用测试自建的 loopback fixture，不使用真实账户。只有这些步骤全部通过才上传对应平台产物。
 
 目前没有发布吞吐、首字延迟或 RSS 测量结果。缩小窗口会改变可复用的历史，不能单凭参数推断速度和压缩比。一条 TCP 连接中的流可以交错发送，但丢包恢复仍可能让所有流共同等待。
 

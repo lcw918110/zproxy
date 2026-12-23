@@ -169,6 +169,8 @@ const README = readRepoFile("README.md");
 const PROTOCOL = readRepoFile("docs/PROTOCOL.md");
 const AGENTS = readRepoFile("AGENTS.md");
 const OMP_PARITY = readRepoFile("docs/OMP_PARITY.md");
+const PACKAGING_README = readRepoFile("packaging/README.md");
+const PACKAGING_NOTICE = readRepoFile("packaging/NOTICE.md");
 const PACKAGE_JSON = JSON.parse(readRepoFile("plugins/omp/package.json"));
 
 describe("Wave 5 contract: CLI defaults & budget parity (README.md vs Options.fs)", () => {
@@ -302,6 +304,38 @@ describe("Wave 5 contract: docs/OMP_PARITY.md and AGENTS.md consistency", () => 
       mustContain: ["`OmpForge`", "`lib/`", "`shim/`", "`features/`", "`local/`", "`router/`", "`agy-fix/`"],
       mustNotContain: [],
     },
+    {
+      name: "README.md documents HTTPS http/1.1 ALPN tunnel, --uuid-file, dual-arch macOS + win-x64 bundles, and cross-platform libzstd",
+      text: README,
+      mustContain: [
+        "http/1.1",
+        "--uuid-file",
+        "--extra-target osx-x64",
+        "build-client-bundle.py",
+        "smoke-client-bundle.py",
+        "libzstd.1.dylib",
+        "libzstd.dll",
+      ],
+      mustNotContain: ["通过权限受限的 Unix socket 与 F# 通信"],
+    },
+    {
+      name: "PROTOCOL.md documents cross-platform IPC (POSIX Unix socket + Windows capability-token loopback) and cross-platform Zstd",
+      text: PROTOCOL,
+      mustContain: ["X-Zproxy-Ipc-Token", "libzstd.1.dylib", "libzstd.dll"],
+      mustNotContain: ["也不消除对运行系统 `libzstd.so.1` 的依赖"],
+    },
+    {
+      name: "AGENTS.md documents cross-platform Zstd resolution, dual-arch macOS/Windows client bundles, and --uuid-file",
+      text: AGENTS,
+      mustContain: ["libzstd.1.dylib", "libzstd.dll", "osx-arm64", "osx-x64", "win-x64", "--uuid-file"],
+      mustNotContain: ["Linux needs `libzstd.so.1`; NativeAOT builds also need the native toolchain."],
+    },
+    {
+      name: "packaging/README.md and packaging/NOTICE.md cover macOS/Windows client bundles alongside Linux AppImage",
+      text: `${PACKAGING_README}\n${PACKAGING_NOTICE}`,
+      mustContain: ["zproxy-omp-client-", "https://github.com/facebook/zstd", "--extra-target osx-x64", "smoke-client-bundle.py"],
+      mustNotContain: ["This AppImage includes the zproxy NativeAOT program"],
+    },
   ];
 
   test.each(docParityCases)("$name", ({ text, mustContain, mustNotContain }) => {
@@ -314,6 +348,8 @@ describe("Wave 5 contract: docs/OMP_PARITY.md and AGENTS.md consistency", () => 
     { relPath: "docs/PROTOCOL.md", text: PROTOCOL },
     { relPath: "AGENTS.md", text: AGENTS },
     { relPath: "docs/OMP_PARITY.md", text: OMP_PARITY },
+    { relPath: "packaging/README.md", text: PACKAGING_README },
+    { relPath: "packaging/NOTICE.md", text: PACKAGING_NOTICE },
   ];
 
   test.each(docsWithLinks)("all relative Markdown links in $relPath resolve inside the repository", ({ relPath, text }) => {

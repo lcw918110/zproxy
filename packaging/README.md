@@ -1,4 +1,6 @@
-# Linux AppImage
+# Packaging: Linux AppImage & Cross-Platform Client Bundles
+
+## Linux AppImage
 
 The normal `zproxy-linux-x64` artifact contains the small NativeAOT core. The
 optional `zproxy-omp-linux-x64` artifact is a real AppImage containing that core,
@@ -98,6 +100,27 @@ For macOS (`osx-arm64`, `osx-x64`) and Windows (`win-x64`, `win-arm64`) clients,
 `zproxy-omp-client-<target>.zip` on Windows) alongside `.sha256` and
 `.bundle.json` provenance sidecars:
 
+```sh
+# macOS (dual-architecture osx-arm64 + osx-x64 from one macOS host)
+python3 scripts/prepare-omp.py --extra-target osx-arm64 --extra-target osx-x64
+python3 scripts/prepare-forge.py
+dotnet publish src/ZProxy/ZProxy.fsproj --configuration Release \
+  --runtime osx-arm64 --self-contained true -p:PublishAot=true --output artifacts/osx-arm64
+python3 scripts/build-client-bundle.py --target osx-arm64 --binary artifacts/osx-arm64/ZProxy
+dotnet publish src/ZProxy/ZProxy.fsproj --configuration Release \
+  --runtime osx-x64 --self-contained true -p:PublishAot=true --output artifacts/osx-x64
+python3 scripts/build-client-bundle.py --target osx-x64 --binary artifacts/osx-x64/ZProxy
+python3 scripts/smoke-client-bundle.py --bundle artifacts/zproxy-omp-client-osx-arm64.tar.gz
+
+# Windows (win-x64, Python 3.12+ and MSVC/Clang NativeAOT toolchain)
+python scripts/prepare-omp.py
+python scripts/prepare-forge.py
+dotnet publish src/ZProxy/ZProxy.fsproj --configuration Release \
+  --runtime win-x64 --self-contained true -p:PublishAot=true --output artifacts/win-x64
+python scripts/build-client-bundle.py --target win-x64 --binary artifacts/win-x64/ZProxy.exe
+python scripts/smoke-client-bundle.py --bundle artifacts/zproxy-omp-client-win-x64.zip
+```
+
 | Path inside `zproxy-omp-client-<target>/` | Purpose |
 | --- | --- |
 | `ZProxy` or `ZProxy.exe` | NativeAOT core executable |
@@ -107,10 +130,28 @@ For macOS (`osx-arm64`, `osx-x64`) and Windows (`win-x64`, `win-arm64`) clients,
 | `bundle.json` | Target, binary, addon, zstd, Forge, and upstream commit/checksum provenance |
 | `licenses/` | Runtime notices for zproxy, .NET, Zstd, Bun, OMP, shims, and Forge |
 
+On macOS, `build-client-bundle.py` reuses a matching-architecture host `libzstd`
+after normalizing its Mach-O install name, or automatically builds the target
+architecture `libzstd.1.dylib` from the latest official `facebook/zstd` release
+source tarball when cross-bundling (for example `osx-x64` on an Apple Silicon
+runner or `osx-arm64` on an Intel runner), then audits every Mach-O binary so zero
+`/opt/homebrew` or `/usr/local` load commands remain. On Windows,
+`build-client-bundle.py` resolves `libzstd.dll` from the official `facebook/zstd`
+release archive, verifies PE machine headers, and materializes all intra-`omp`
+workspace symlinks and NTFS directory junctions (including drive-prefixed
+intra-workspace links) into real files while failing on any out-of-bundle target.
+
 Because `Omp.fs` resolves `./omp` and `./omp/bin/bun(.exe)` relative to
 `AppContext.BaseDirectory`, extracted client bundles run directly with
 `./ZProxy client --server http(s)://... --uuid-file /path/to/uuid --omp` without
-extra path flags or host Bun/.NET installations. `scripts/smoke-client-bundle.py`
+extra path flags or host Bun/.NET installations. Forge tool-call repair discovers
+host Python 3.12+ via `ZPROXY_PYTHON`, the Windows `py -3` launcher, `PATH`, or
+standard macOS/Windows Python installation directories. Private IPC uses `0700`/`0600`
+Unix domain sockets on macOS/POSIX and 256-bit capability-gated (`X-Zproxy-Ipc-Token`)
+`127.0.0.1` loopback TCP with stdin-EOF parent-death supervision and windowless
+child spawning (`CreateNoWindow` / `windowsHide`) on Windows.
+
+`scripts/smoke-client-bundle.py`
 verifies sidecar digests, binary Mach-O/PE ABI headers, zero external Homebrew
 dylib linkage on macOS, zero symlinks in Windows `.zip` bundles, hermetic
 ordinary proxy forwarding, `--uuid-file` BOM/CRLF handling, streaming OMP SSE,
