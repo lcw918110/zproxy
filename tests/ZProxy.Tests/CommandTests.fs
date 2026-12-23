@@ -52,6 +52,36 @@ module CommandTests =
         Assert.Equal(TimeSpan.FromSeconds(15.0), options.ConnectTimeout)
 
     [<Fact>]
+    let ``A client reads its user UUID from a private file with Unix or Windows line endings`` () =
+        let tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "zproxy-cmd-" + Guid.NewGuid().ToString("N"))
+        System.IO.Directory.CreateDirectory(tempDir) |> ignore
+        try
+            for suffix, prefix in [ "\n", ""; "\r\n", "\uFEFF"; "", "" ] do
+                let path = System.IO.Path.Combine(tempDir, Guid.NewGuid().ToString("N") + ".uuid")
+                System.IO.File.WriteAllText(path, prefix + userUuid + suffix, System.Text.UTF8Encoding(false))
+                let pending = client [| "--uuid-file"; path |]
+                Assert.Equal(Some path, pending.SecretFile)
+                let options = bind (fun _ -> failwith "Environment should not be read when --uuid-file is set.") pending
+                Assert.Equal(userUuid, options.UserUuid)
+            let badPath = System.IO.Path.Combine(tempDir, "invalid.uuid")
+            System.IO.File.WriteAllText(badPath, "secret-invalid-uuid-content\n")
+            match Program.bindEnvironment (fun _ -> "") (client [| "--uuid-file"; badPath |]) with
+            | Error message -> Assert.DoesNotContain("secret-invalid-uuid-content", message)
+            | Ok _ -> failwith "Expected invalid UUID file to fail."
+            let hugePath = System.IO.Path.Combine(tempDir, "huge.uuid")
+            System.IO.File.WriteAllText(hugePath, String.replicate 300 "a")
+            Assert.True(Program.bindEnvironment (fun _ -> "") (client [| "--uuid-file"; hugePath |]) |> Result.isError)
+        finally
+            if System.IO.Directory.Exists(tempDir) then System.IO.Directory.Delete(tempDir, true)
+
+    [<Theory>]
+    [<InlineData("client --server http://example.test --uuid-env MY_UUID --uuid-file /tmp/user.uuid")>]
+    [<InlineData("server --gateway http://gateway.test --uuid-file /tmp/user.uuid")>]
+    [<InlineData("client --server http://example.test --uuid-file")>]
+    let ``UUID file option enforces role and mutual exclusion`` (command: string) =
+        Assert.NotEmpty(error (command.Split(' ', StringSplitOptions.RemoveEmptyEntries)))
+
+    [<Fact>]
     let ``A client reads only its selected UUID variable`` () =
         let pending = client [| "--uuid-env"; "MY_USER_UUID"; "--connect-timeout-seconds"; "3.5" |]
         let requested = ResizeArray<string>()
@@ -209,24 +239,39 @@ module CommandTests =
         Assert.NotEmpty(error (command.Split(' ', StringSplitOptions.RemoveEmptyEntries)))
 
     [<Theory>]
-    [<InlineData("https://example.test")>]
+    [<InlineData("ws://example.test")>]
+    [<InlineData("wss://example.test")>]
+    [<InlineData("ftp://example.test")>]
     [<InlineData("http://example.test/other")>]
+    [<InlineData("https://example.test/other")>]
     [<InlineData("http://example.test/tunnel?token=secret")>]
+    [<InlineData("https://example.test/tunnel?token=secret")>]
     [<InlineData("http://example.test/#fragment")>]
+    [<InlineData("https://example.test/#fragment")>]
     [<InlineData("http://user:secret@example.test")>]
+    [<InlineData("https://user:secret@example.test")>]
     [<InlineData("http://example.test:0")>]
+    [<InlineData("https://example.test:0")>]
     [<InlineData("example.test")>]
-    let ``The server URL must name the HTTP tunnel endpoint`` value =
+    let ``The server URL must name the HTTP or HTTPS tunnel endpoint`` value =
         Assert.NotEmpty(error [| "client"; "--server"; value |])
 
     [<Theory>]
-    [<InlineData("http://example.test")>]
-    [<InlineData("http://example.test/")>]
-    [<InlineData("http://example.test/tunnel")>]
-    [<InlineData("http://[::1]:8080/tunnel")>]
-    let ``Both authority and tunnel URLs use the fixed endpoint`` value =
+    [<InlineData("http://example.test", "http", 80)>]
+    [<InlineData("http://example.test/", "http", 80)>]
+    [<InlineData("http://example.test/tunnel", "http", 80)>]
+    [<InlineData("http://[::1]:8080/tunnel", "http", 8080)>]
+    [<InlineData("https://example.test", "https", 443)>]
+    [<InlineData("https://example.test/", "https", 443)>]
+    [<InlineData("https://proxy.example.test:8000/", "https", 8000)>]
+    [<InlineData("https://[::1]:8443/tunnel", "https", 8443)>]
+    let ``Both HTTP and HTTPS authority and tunnel URLs use the fixed endpoint`` (value: string) (scheme: string) (port: int) =
         match parse [| "client"; "--server"; value |] with
-        | Program.StartClient pending -> Assert.Equal("/tunnel", (pending.Create userUuid None).Server.AbsolutePath)
+        | Program.StartClient pending ->
+            let server = (pending.Create userUuid None).Server
+            Assert.Equal(scheme, server.Scheme)
+            Assert.Equal(port, server.Port)
+            Assert.Equal("/tunnel", server.AbsolutePath)
         | _ -> failwith "Expected client options."
 
     [<Theory>]

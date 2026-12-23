@@ -2,6 +2,7 @@ namespace ZProxy
 
 open System
 open System.IO
+open System.Reflection
 open System.Runtime.InteropServices
 open System.Threading
 
@@ -19,31 +20,78 @@ module Zstd =
         val mutable Position: unativeint
         new(pointer, size) = { Pointer = pointer; Size = unativeint size; Position = 0un }
 
-    // The runtime package must supply this Linux library.
+    let private resolverGate = obj()
+    let mutable private resolverInstalled = false
+
+    let private resolveZstd (libraryName: string) (assembly: Assembly) (searchPath: Nullable<DllImportSearchPath>) : nativeint =
+        if libraryName <> "zstd" then 0n
+        else
+            let baseDir = AppContext.BaseDirectory
+            let bundledNames =
+                if OperatingSystem.IsWindows() then [ "libzstd.dll"; "zstd.dll"; "libzstd-1.dll" ]
+                elif OperatingSystem.IsMacOS() then [ "libzstd.1.dylib"; "libzstd.dylib" ]
+                else [ "libzstd.so.1"; "libzstd.so" ]
+            let systemNames =
+                if OperatingSystem.IsWindows() then [ "libzstd.dll"; "zstd.dll"; "libzstd-1.dll"; "zstd" ]
+                elif OperatingSystem.IsMacOS() then [ "libzstd.1.dylib"; "libzstd.dylib"; "zstd" ]
+                else [ "libzstd.so.1"; "libzstd.so"; "zstd" ]
+            let fallbackPaths =
+                if OperatingSystem.IsMacOS() then
+                    [ "/opt/homebrew/lib/libzstd.1.dylib"
+                      "/opt/homebrew/lib/libzstd.dylib"
+                      "/usr/local/lib/libzstd.1.dylib"
+                      "/usr/local/lib/libzstd.dylib"
+                      "/opt/local/lib/libzstd.1.dylib" ]
+                else []
+            let mutable handle = 0n
+            for dir in [ baseDir; (if String.IsNullOrWhiteSpace(baseDir) then "" else Path.Combine(baseDir, "lib")) ] do
+                if not (String.IsNullOrWhiteSpace(dir)) then
+                    for name in bundledNames do
+                        let candidate = Path.Combine(dir, name)
+                        if handle = 0n && File.Exists(candidate) then
+                            NativeLibrary.TryLoad(candidate, &handle) |> ignore
+            for name in systemNames do
+                if handle = 0n then
+                    NativeLibrary.TryLoad(name, assembly, searchPath, &handle) |> ignore
+            for candidate in fallbackPaths do
+                if handle = 0n && File.Exists(candidate) then
+                    NativeLibrary.TryLoad(candidate, &handle) |> ignore
+            handle
+
+    let private ensureResolver () =
+        if not (Volatile.Read(&resolverInstalled)) then
+            lock resolverGate (fun () ->
+                if not resolverInstalled then
+                    try
+                        NativeLibrary.SetDllImportResolver(typeof<Buffer>.Assembly, DllImportResolver(resolveZstd))
+                    with :? InvalidOperationException -> ()
+                    Volatile.Write(&resolverInstalled, true))
+
+    // Resolved dynamically across Linux, macOS, and Windows (bundled or system libzstd).
     module private Native =
-        [<DllImport("libzstd.so.1", EntryPoint = "ZSTD_createCStream")>]
+        [<DllImport("zstd", EntryPoint = "ZSTD_createCStream")>]
         extern nativeint createCompressor()
-        [<DllImport("libzstd.so.1", EntryPoint = "ZSTD_freeCStream")>]
+        [<DllImport("zstd", EntryPoint = "ZSTD_freeCStream")>]
         extern unativeint freeCompressor(nativeint context)
-        [<DllImport("libzstd.so.1", EntryPoint = "ZSTD_initCStream")>]
+        [<DllImport("zstd", EntryPoint = "ZSTD_initCStream")>]
         extern unativeint initCompressor(nativeint context, int level)
-        [<DllImport("libzstd.so.1", EntryPoint = "ZSTD_CCtx_setParameter")>]
+        [<DllImport("zstd", EntryPoint = "ZSTD_CCtx_setParameter")>]
         extern unativeint setCompressor(nativeint context, int parameter, int value)
-        [<DllImport("libzstd.so.1", EntryPoint = "ZSTD_compressStream2")>]
+        [<DllImport("zstd", EntryPoint = "ZSTD_compressStream2")>]
         extern unativeint compress(nativeint context, Buffer& output, Buffer& input, int operation)
-        [<DllImport("libzstd.so.1", EntryPoint = "ZSTD_createDStream")>]
+        [<DllImport("zstd", EntryPoint = "ZSTD_createDStream")>]
         extern nativeint createDecompressor()
-        [<DllImport("libzstd.so.1", EntryPoint = "ZSTD_freeDStream")>]
+        [<DllImport("zstd", EntryPoint = "ZSTD_freeDStream")>]
         extern unativeint freeDecompressor(nativeint context)
-        [<DllImport("libzstd.so.1", EntryPoint = "ZSTD_initDStream")>]
+        [<DllImport("zstd", EntryPoint = "ZSTD_initDStream")>]
         extern unativeint initDecompressor(nativeint context)
-        [<DllImport("libzstd.so.1", EntryPoint = "ZSTD_DCtx_setParameter")>]
+        [<DllImport("zstd", EntryPoint = "ZSTD_DCtx_setParameter")>]
         extern unativeint setDecompressor(nativeint context, int parameter, int value)
-        [<DllImport("libzstd.so.1", EntryPoint = "ZSTD_decompressStream")>]
+        [<DllImport("zstd", EntryPoint = "ZSTD_decompressStream")>]
         extern unativeint decompress(nativeint context, Buffer& output, Buffer& input)
-        [<DllImport("libzstd.so.1", EntryPoint = "ZSTD_isError")>]
+        [<DllImport("zstd", EntryPoint = "ZSTD_isError")>]
         extern uint32 isError(unativeint code)
-        [<DllImport("libzstd.so.1", EntryPoint = "ZSTD_getErrorName")>]
+        [<DllImport("zstd", EntryPoint = "ZSTD_getErrorName")>]
         extern nativeint errorName(unativeint code)
 
     let private check code =
@@ -65,6 +113,7 @@ module Zstd =
         let outputStore = new MemoryStream(MaxChunkBytes)
         do
             checkWindow "windowLog" window
+            ensureResolver ()
             context <- Native.createCompressor()
             if context = 0n then raise (OutOfMemoryException("Cannot create Zstd compressor"))
             try
@@ -123,6 +172,7 @@ module Zstd =
         let outputStore = new MemoryStream(MaxChunkBytes)
         do
             checkWindow "maxWindowLog" window
+            ensureResolver ()
             context <- Native.createDecompressor()
             if context = 0n then raise (OutOfMemoryException("Cannot create Zstd decompressor"))
             try

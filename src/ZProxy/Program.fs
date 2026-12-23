@@ -12,6 +12,7 @@ open System.Threading.Tasks
 module Program =
     type PendingOptions<'T> =
         { SecretEnvironment: string
+          SecretFile: string option
           TokenEnvironment: string option
           Create: string -> string option -> 'T }
 
@@ -48,13 +49,14 @@ module Program =
 
     let private serverUri value =
         match Uri.TryCreate(value, UriKind.Absolute) with
-        | true, uri when uri.Scheme = Uri.UriSchemeHttp && uri.Host.Length > 0
+        | true, uri when (uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps)
+                         && uri.Host.Length > 0
                          && uri.Port > 0 && uri.UserInfo = "" && uri.Query = "" && uri.Fragment = ""
                          && (uri.AbsolutePath = "/" || uri.AbsolutePath = "/tunnel") ->
             let builder = UriBuilder(uri)
             builder.Path <- "/tunnel"
             builder.Uri
-        | _ -> reject "--server must be http://host[:port] or http://host[:port]/tunnel, without credentials, query, or fragment."
+        | _ -> reject "--server must be http(s)://host[:port] or http(s)://host[:port]/tunnel, without credentials, query, or fragment."
 
     let private seconds name (value: string) =
         match Double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture) with
@@ -67,6 +69,11 @@ module Program =
     let private environmentName option (value: string) =
         if String.IsNullOrWhiteSpace(value) || value.IndexOfAny([| '='; '\000' |]) >= 0 then
             reject $"{option} must name an environment variable."
+        value
+
+    let private secretFilePath option (value: string) =
+        if String.IsNullOrWhiteSpace(value) || value.IndexOf('\000') >= 0 then
+            reject $"{option} must name a secret file."
         value
 
     /// Parse arguments without reading the environment or starting a listener.
@@ -86,7 +93,7 @@ module Program =
                               "--max-streams"; "--stream-window-bytes"; "--omp"; "--omp-dir"; "--bun" ]
                     let allowed =
                         if role = "client" then
-                            Set.union common (set [ "--server"; "--uuid-env"; "--connect-timeout-seconds"; "--omp-reasoning-order" ])
+                            Set.union common (set [ "--server"; "--uuid-env"; "--uuid-file"; "--connect-timeout-seconds"; "--omp-reasoning-order" ])
                         else
                             Set.union common (set [ "--max-tunnels"; "--max-user-tunnels"; "--handshake-timeout-seconds";
                                                    "--admin-password-env"; "--gateway"; "--gateway-token-env";
@@ -97,7 +104,7 @@ module Program =
                         let name = args[index]
                         if not (allowed.Contains(name)) then
                             if name.StartsWith("--password", StringComparison.Ordinal) then
-                                reject "Select --uuid-env for clients or --admin-password-env for the server."
+                                reject "Select --uuid-env or --uuid-file for clients, or --admin-password-env for the server."
                             reject $"Unsupported {role} option. See --help."
                         if values.ContainsKey(name) then
                             reject $"Option '{name}' is repeated."
@@ -145,10 +152,17 @@ module Program =
                         let server =
                             match Map.tryFind "--server" values with
                             | Some value -> serverUri value
-                            | None -> reject "The client needs --server http://host[:port]."
+                            | None -> reject "The client needs --server http(s)://host[:port]."
                         let timeout = value "--connect-timeout-seconds" "15" |> seconds "--connect-timeout-seconds"
+                        if values.ContainsKey("--uuid-env") && values.ContainsKey("--uuid-file") then
+                            reject "Use either --uuid-env or --uuid-file."
+                        let secretFile = Map.tryFind "--uuid-file" values |> Option.map (secretFilePath "--uuid-file")
+                        let secretEnv =
+                            if secretFile.IsSome then ""
+                            else value "--uuid-env" "ZPROXY_USER_UUID" |> environmentName "--uuid-env"
                         let options =
-                            { SecretEnvironment = value "--uuid-env" "ZPROXY_USER_UUID" |> environmentName "--uuid-env"
+                            { SecretEnvironment = secretEnv
+                              SecretFile = secretFile
                               TokenEnvironment = None
                               Create = fun uuid _ ->
                                   let credential = Crypto.deriveUserCredential uuid
@@ -176,6 +190,7 @@ module Program =
                         if webListen.Port = listen.Port then reject "The web and tunnel listeners need different ports."
                         let options =
                             { SecretEnvironment = value "--admin-password-env" "ZPROXY_ADMIN_PASSWORD" |> environmentName "--admin-password-env"
+                              SecretFile = None
                               TokenEnvironment = Map.tryFind "--gateway-token-env" values |> Option.map (environmentName "--gateway-token-env")
                               Create = fun password gatewayToken ->
                                   { Options.server listen password with
@@ -191,20 +206,54 @@ module Program =
                         Ok (StartServer options)
         with :? ArgumentException as error -> Error error.Message
 
-    let bindEnvironment (readEnvironment: string -> string) options =
+    let private normalizeFileSecret (raw: string) =
+        if isNull raw then ""
+        else
+            let withoutBom = if raw.StartsWith("\uFEFF", StringComparison.Ordinal) then raw.Substring(1) else raw
+            withoutBom.TrimEnd([| '\r'; '\n' |])
+
+    let private readBoundedSecretFile (path: string) =
+        if not (System.IO.File.Exists(path)) then reject "The secret file does not exist."
+        use stream = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read)
+        let buffer = Array.zeroCreate<byte> 257
+        let mutable total = 0
+        let mutable reading = true
+        while reading && total < buffer.Length do
+            let count = stream.Read(buffer, total, buffer.Length - total)
+            if count = 0 then reading <- false
+            else total <- total + count
+        if total > 256 then reject "The secret file exceeds the 256-byte bound."
         try
-            let required name =
+            System.Text.UTF8Encoding(false, true).GetString(buffer, 0, total)
+        with :? System.Text.DecoderFallbackException ->
+            reject "The secret file must contain valid UTF-8 text."
+
+    let bindSecrets (readEnvironment: string -> string) (readFile: string -> string) options =
+        try
+            let requiredEnv name =
                 let secret = readEnvironment name
                 if String.IsNullOrWhiteSpace(secret) then reject $"Environment variable '{name}' must contain a secret."
                 secret
-            let secret = required options.SecretEnvironment
-            let token = options.TokenEnvironment |> Option.map required
+            let secret =
+                match options.SecretFile with
+                | Some path ->
+                    let value = normalizeFileSecret (readFile path)
+                    if String.IsNullOrWhiteSpace(value) then reject "The secret file must contain a secret."
+                    value
+                | None -> requiredEnv options.SecretEnvironment
+            let token = options.TokenEnvironment |> Option.map requiredEnv
             Ok (options.Create secret token)
-        with :? ArgumentException as error -> Error error.Message
+        with
+        | :? ArgumentException as error -> Error error.Message
+        | :? System.IO.IOException -> Error "Cannot read the secret file."
+        | :? UnauthorizedAccessException -> Error "Cannot read the secret file."
+
+    let bindEnvironment (readEnvironment: string -> string) options =
+        bindSecrets readEnvironment readBoundedSecretFile options
 
     let helpText = $"""zproxy - Encrypted HTTP/1.1 streaming proxy
 Usage:
-  zproxy client --server http://host[:port] [options]
+  zproxy client --server http(s)://host[:port] [options]
   zproxy server --gateway http://remote-omp:port [options]
   zproxy server --omp --omp-config remote.json [options]
 
@@ -220,6 +269,7 @@ Common options:
 Client options:
   --omp-reasoning-order             Hold visible output until reasoning is complete; requires --omp
   --uuid-env NAME                   User UUID variable; default: ZPROXY_USER_UUID
+  --uuid-file PATH                  Read the user UUID from a private file instead of an environment variable
   --connect-timeout-seconds N       Greater than 0, at most 3600; default: 15
 Server options:
   --admin-password-env NAME         Admin password variable; default: ZPROXY_ADMIN_PASSWORD
@@ -261,7 +311,7 @@ The web listener exposes public /reports and password-protected /admin."""
                         if OperatingSystem.IsWindows() then null
                         else PosixSignalRegistration.Create(PosixSignal.SIGTERM, fun signal -> signal.Cancel <- true; stop.Cancel())
                     let resolve options =
-                        match bindEnvironment Environment.GetEnvironmentVariable options with
+                        match bindSecrets Environment.GetEnvironmentVariable readBoundedSecretFile options with
                         | Ok value -> value
                         | Error message -> reject message
                     let work =

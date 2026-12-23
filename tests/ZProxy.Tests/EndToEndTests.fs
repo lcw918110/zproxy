@@ -5,7 +5,10 @@ open System.Collections.Concurrent
 open System.IO
 open System.Net
 open System.Net.Http
+open System.Net.Security
 open System.Net.Sockets
+open System.Security.Cryptography
+open System.Security.Cryptography.X509Certificates
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -759,4 +762,152 @@ module EndToEndTests =
         Assert.DoesNotContain(user.Uuid, report)
         Assert.DoesNotContain(uuid, report)
         Assert.DoesNotContain(user.User.Id, report)
+    }
+
+    let private createSelfSignedLoopbackCert () =
+        use rsa = RSA.Create(2048)
+        let req = CertificateRequest("CN=127.0.0.1", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+        let san = SubjectAlternativeNameBuilder()
+        san.AddIpAddress(IPAddress.Loopback)
+        san.AddDnsName("localhost")
+        req.CertificateExtensions.Add(san.Build())
+        req.CertificateExtensions.Add(X509BasicConstraintsExtension(false, false, 0, false))
+        use ephemeral = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5.0), DateTimeOffset.UtcNow.AddDays(1.0))
+        let pfx = ephemeral.Export(X509ContentType.Pfx)
+        X509CertificateLoader.LoadPkcs12(pfx, null, X509KeyStorageFlags.Exportable)
+
+    type private TlsRelay(target: IPEndPoint, cert: X509Certificate2, serverAlpn: SslApplicationProtocol list, ct: CancellationToken) =
+        let listener = new TcpListener(IPAddress.Loopback, 0)
+        let jobs = ConcurrentBag<Task>()
+        let negotiated = ConcurrentQueue<SslApplicationProtocol>()
+        do listener.Start()
+        let serveClient (incoming: TcpClient) = task {
+            use incoming = incoming
+            incoming.NoDelay <- true
+            use ssl = new SslStream(incoming.GetStream(), false)
+            try
+                let auth = SslServerAuthenticationOptions(ServerCertificate = cert, ClientCertificateRequired = false)
+                if not (List.isEmpty serverAlpn) then
+                    auth.ApplicationProtocols <- ResizeArray(serverAlpn)
+                do! ssl.AuthenticateAsServerAsync(auth, ct)
+                let firstByte = Array.zeroCreate<byte> 1
+                let! firstRead = ssl.ReadAsync(firstByte.AsMemory(), ct)
+                if firstRead > 0 then
+                    negotiated.Enqueue(ssl.NegotiatedApplicationProtocol)
+                    use outgoing = new TcpClient()
+                    outgoing.NoDelay <- true
+                    do! outgoing.ConnectAsync(target.Address, target.Port, ct)
+                    do! outgoing.GetStream().WriteAsync(firstByte.AsMemory(0, 1), ct)
+                    let up = ssl.CopyToAsync(outgoing.GetStream(), ct)
+                    let down = outgoing.GetStream().CopyToAsync(ssl, ct)
+                    let! _ = Task.WhenAny(up, down)
+                    outgoing.Dispose()
+                    incoming.Dispose()
+                    try do! Task.WhenAll(up, down) with _ -> ()
+            with _ -> ()
+        }
+        let acceptLoop = task {
+            try
+                while not ct.IsCancellationRequested do
+                    let! client = listener.AcceptTcpClientAsync(ct)
+                    jobs.Add(serveClient client)
+            with _ -> ()
+        }
+        member _.HttpsUri = Uri($"https://127.0.0.1:{(listener.LocalEndpoint :?> IPEndPoint).Port}/tunnel")
+        member _.NegotiatedProtocols = negotiated.ToArray()
+        member _.StopAsync() = task {
+            listener.Stop()
+            try do! acceptLoop with _ -> ()
+            try do! Task.WhenAll(jobs.ToArray()) with _ -> ()
+        }
+
+    let private startClientWithTls server uuid limits tlsValidator (ct: CancellationToken) = task {
+        use port = new TcpListener(IPAddress.Loopback, 0)
+        port.Start()
+        let endpoint = port.LocalEndpoint :?> IPEndPoint
+        let source = CancellationTokenSource.CreateLinkedTokenSource(ct)
+        let options = { Options.client endpoint server uuid with Limits = limits }
+        port.Stop()
+        let work = Client.runWithTls options [] [] tlsValidator source.Token
+        let running = new RunningClient(endpoint, source, work)
+        try
+            do! waitForListener endpoint work source.Token
+            return running
+        with error ->
+            do! (running :> IAsyncDisposable).DisposeAsync()
+            return raise error
+    }
+
+    [<Fact>]
+    let ``HTTPS tunnel enforces certificate validation, negotiates HTTP 1.1 ALPN, and streams full-duplex SSE`` () = task {
+        use deadline = new Deadline()
+        let ct = deadline.Token
+        use origin = new TcpListener(IPAddress.Loopback, 0)
+        origin.Start()
+        let originEndpoint = origin.LocalEndpoint :?> IPEndPoint
+        let firstArrived = signal ()
+        let releaseTail = signal ()
+        let serveOrigin = task {
+            use! socket = origin.AcceptTcpClientAsync(ct)
+            use wire = new HttpWire.Connection(socket.GetStream())
+            let! head = wire.ReadHeadAsync(ct)
+            Assert.Equal("POST /v1/chat/completions HTTP/1.1", head.StartLine)
+            let! body = readAll wire.Body ct
+            Assert.Equal("https-stream-request", body)
+            do! wire.WriteHeadAsync(responseHead "text/event-stream", ct)
+            do! wire.Body.WriteAsync(ReadOnlyMemory<byte>("data: first-tls-chunk\n\n"B), ct)
+            do! wire.Body.FlushAsync(ct)
+            do! releaseTail.Task.WaitAsync(ct)
+            do! wire.Body.WriteAsync(ReadOnlyMemory<byte>("data: [DONE]\n\n"B), ct)
+            do! wire.CompleteWritesAsync(ct)
+        }
+
+        use! server = startServer (Some originEndpoint) Options.defaults [ "tls-user" ] None ct
+        let backendEndpoint = IPEndPoint(IPAddress.Loopback, server.TunnelUri.Port)
+        use cert = createSelfSignedLoopbackCert ()
+        let tlsRelay = TlsRelay(backendEndpoint, cert, [ SslApplicationProtocol.Http2; SslApplicationProtocol.Http11 ], ct)
+        try
+            use http = newHttpClient false
+
+            // 1. Default Client.runWithDecoders must reject an untrusted self-signed TLS server before sending tunnel credentials.
+            use! strictClient = startClient tlsRelay.HttpsUri server.Users[0].Uuid Options.defaults [] [] ct
+            use! rejected = post http (strictClient.Url("/v1/chat/completions")) "must-not-send" HttpCompletionOption.ResponseContentRead ct
+            Assert.Equal(HttpStatusCode.BadGateway, rejected.StatusCode)
+            Assert.Equal(0, server.TunnelCount)
+            Assert.False(origin.Pending())
+            do! strictClient.StopAsync()
+
+            // 2. Trusted TLS relay offering [h2; http/1.1] must negotiate http/1.1 and stream SSE before EOF.
+            let expectedThumbprint = cert.Thumbprint
+            let pinCert =
+                RemoteCertificateValidationCallback(fun _ presented _ _ ->
+                    not (isNull presented)
+                    && (new X509Certificate2(presented)).Thumbprint = expectedThumbprint)
+            use! trustedClient = startClientWithTls tlsRelay.HttpsUri server.Users[0].Uuid Options.defaults (Some pinCert) ct
+            use! active = post http (trustedClient.Url("/v1/chat/completions")) "https-stream-request" HttpCompletionOption.ResponseHeadersRead ct
+            Assert.Equal(HttpStatusCode.OK, active.StatusCode)
+            use! stream = active.Content.ReadAsStreamAsync(ct)
+            let! prefix = readText stream "data: first-tls-chunk\n\n".Length ct
+            Assert.Equal("data: first-tls-chunk\n\n", prefix)
+            firstArrived.TrySetResult(()) |> ignore
+            Assert.False(serveOrigin.IsCompleted)
+            releaseTail.TrySetResult(()) |> ignore
+            let! remainder = readAll stream ct
+            Assert.Equal("data: [DONE]\n\n", remainder)
+            do! serveOrigin
+            Assert.Equal(1, server.TunnelCount)
+            Assert.Contains(SslApplicationProtocol.Http11, tlsRelay.NegotiatedProtocols)
+            Assert.DoesNotContain(SslApplicationProtocol.Http2, tlsRelay.NegotiatedProtocols)
+            do! trustedClient.StopAsync()
+
+            // 3. Pointing https:// at a direct non-TLS zproxy tunnel port fails closed with 502 without touching origin.
+            let plainPortAsHttps = Uri($"https://127.0.0.1:{server.TunnelUri.Port}/tunnel")
+            use! mismatchedSchemeClient = startClient plainPortAsHttps server.Users[0].Uuid Options.defaults [] [] ct
+            use! schemeRejected = post http (mismatchedSchemeClient.Url("/v1/chat/completions")) "wrong-scheme" HttpCompletionOption.ResponseContentRead ct
+            Assert.Equal(HttpStatusCode.BadGateway, schemeRejected.StatusCode)
+            Assert.Equal(2, server.TunnelCount)
+            Assert.False(origin.Pending())
+            do! mismatchedSchemeClient.StopAsync()
+        finally
+            tlsRelay.StopAsync().GetAwaiter().GetResult()
     }

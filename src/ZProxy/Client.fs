@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Net
 open System.Net.Http
+open System.Net.Security
 open System.Net.Sockets
 open System.Security.Cryptography
 open System.Threading
@@ -17,12 +18,46 @@ open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Logging
 
 module Client =
+    exception private TlsHandshakeFailed of reason: string
+
     /// One local process uses one live tunnel. Failed requests are never retried here.
-    type private ConnectionOwner(options: Options.ClientOptions, ct: CancellationToken) =
+    type private ConnectionOwner(options: Options.ClientOptions,
+                                 tlsValidator: RemoteCertificateValidationCallback option,
+                                 ct: CancellationToken) =
         let credential = Crypto.deriveUserCredential options.UserUuid
         let lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct)
         let gate = new SemaphoreSlim(1, 1)
         let mutable current: Session.ProxySession option = None
+
+        let openTransport (tcp: TcpClient) (token: CancellationToken) : Task<Stream> = task {
+            if options.Server.Scheme = Uri.UriSchemeHttps then
+                let ssl =
+                    match tlsValidator with
+                    | Some callback -> new SslStream(tcp.GetStream(), false, callback)
+                    | None -> new SslStream(tcp.GetStream(), false)
+                try
+                    let auth =
+                        SslClientAuthenticationOptions(
+                            TargetHost = options.Server.DnsSafeHost,
+                            ApplicationProtocols = ResizeArray([ SslApplicationProtocol.Http11 ]))
+                    do! ssl.AuthenticateAsClientAsync(auth, token)
+                    let negotiated = ssl.NegotiatedApplicationProtocol
+                    if negotiated.Protocol.Length > 0 && negotiated <> SslApplicationProtocol.Http11 then
+                        raise (TlsHandshakeFailed "AlpnMismatch")
+                    return ssl :> Stream
+                with
+                | :? OperationCanceledException as canceled ->
+                    ssl.Dispose()
+                    return raise canceled
+                | :? TlsHandshakeFailed as tlsError ->
+                    ssl.Dispose()
+                    return raise tlsError
+                | error ->
+                    ssl.Dispose()
+                    return raise (TlsHandshakeFailed(error.GetType().Name))
+            else
+                return tcp.GetStream() :> Stream
+        }
 
         let connect callerToken = task {
             use deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, callerToken)
@@ -31,7 +66,8 @@ module Client =
             try
                 tcp.NoDelay <- true
                 do! tcp.ConnectAsync(options.Server.DnsSafeHost, options.Server.Port, deadline.Token)
-                let wire = new HttpWire.Connection(tcp.GetStream())
+                let! transport = openTransport tcp deadline.Token
+                let wire = new HttpWire.Connection(transport)
                 try
                     let! keys, preamble, agreed = Handshake.connect wire options.Server credential options.Limits deadline.Token
                     let tunnel =
@@ -41,10 +77,14 @@ module Client =
                         finally
                             CryptographicOperations.ZeroMemory(keys.KeyC2S.AsSpan())
                             CryptographicOperations.ZeroMemory(keys.KeyS2C.AsSpan())
-                    let close () = (wire :> IDisposable).Dispose(); tcp.Dispose()
+                    let close () =
+                        (wire :> IDisposable).Dispose()
+                        transport.Dispose()
+                        tcp.Dispose()
                     return new Session.ProxySession(tunnel, agreed, true, None, close, lifetime.Token)
                 with error ->
                     (wire :> IDisposable).Dispose()
+                    transport.Dispose()
                     return raise error
             with error ->
                 tcp.Dispose()
@@ -100,7 +140,11 @@ module Client =
 
     /// Keep a safe diagnostic without logging exception data or credentials.
     let private logFailure (error: exn) =
-        eprintfn "zproxy: client request failed (%s)" (error.GetType().Name)
+        match error with
+        | TlsHandshakeFailed reason ->
+            eprintfn "zproxy: client TLS handshake failed (%s); verify certificate trust and HTTP/1.1 ALPN, or use http:// when the tunnel port speaks direct zproxy v5" reason
+        | _ ->
+            eprintfn "zproxy: client request failed (%s)" (error.GetType().Name)
 
     let private proxy (handler: ProxyHandler) (context: HttpContext) = task {
         let token = context.RequestAborted
@@ -160,16 +204,19 @@ module Client =
                 do! context.Response.WriteAsync("The proxy request failed. It was not replayed.", token)
     }
 
-    let runWithDecoders (options: Options.ClientOptions) (plugins: IProxyPlugin list)
-                        (decoders: IResponseDecoder list) (ct: CancellationToken) = task {
+    let internal runWithTls (options: Options.ClientOptions) (plugins: IProxyPlugin list)
+                            (decoders: IResponseDecoder list)
+                            (tlsValidator: RemoteCertificateValidationCallback option)
+                            (ct: CancellationToken) = task {
         Options.validate options.Limits |> ignore
         if String.IsNullOrWhiteSpace(options.UserUuid) then invalidArg "options" "A user UUID is required."
-        if not options.Server.IsAbsoluteUri || options.Server.Scheme <> "http"
+        if not options.Server.IsAbsoluteUri
+           || (options.Server.Scheme <> Uri.UriSchemeHttp && options.Server.Scheme <> Uri.UriSchemeHttps)
            || options.Server.UserInfo <> "" || options.Server.Query <> "" || options.Server.Fragment <> ""
            || options.Server.Port < 1
            || (options.Server.AbsolutePath <> "/" && options.Server.AbsolutePath <> "/tunnel") then
-            invalidArg "options" "The tunnel server must name an HTTP authority or /tunnel endpoint."
-        use connection = new ConnectionOwner(options, ct)
+            invalidArg "options" "The tunnel server must name an HTTP or HTTPS authority or /tunnel endpoint."
+        use connection = new ConnectionOwner(options, tlsValidator, ct)
         use deltaStore = new Delta.AnchorStore()
         let send request token = task {
             let! reply = Delta.wrapClient deltaStore Delta.DefaultMinKeepBytes connection.SendAsync request token
@@ -203,5 +250,9 @@ module Client =
         do! connection.CloseAsync()
         match failure with Some error -> return raise error | None -> return ()
     }
+
+    let runWithDecoders (options: Options.ClientOptions) (plugins: IProxyPlugin list)
+                        (decoders: IResponseDecoder list) (ct: CancellationToken) =
+        runWithTls options plugins decoders None ct
 
     let run options plugins ct = runWithDecoders options plugins [] ct
